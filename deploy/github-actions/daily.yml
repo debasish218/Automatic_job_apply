@@ -3,12 +3,12 @@
 #
 # Private repo layout:  data/ (jobs.db + cache)   resumes/*.pdf   .github/workflows/daily.yml   .gitignore
 # Secrets (repo Settings → Secrets and variables → Actions): GEMINI_API_KEY, GMAIL_CREDENTIALS_JSON, GMAIL_TOKEN_JSON
-# Optional variables: DAILY_EMAIL_LIMIT (default 30), DAILY_RUN_MINUTES (default 35)
+# Optional variables: DAILY_EMAIL_LIMIT (default 30), DAILY_RUN_MINUTES (default 55)
 name: Daily job agent
 
 on:
-  schedule:
-    - cron: "30 8 * * *"          # 08:30 UTC = 14:00 IST, just after the Gemini free quota resets (13:30 IST)
+  # Started daily by a Cloudflare cron Worker (deploy/cloudflare/) — GitHub's own schedule
+  # does not fire reliably for private repos on a free account.
   workflow_dispatch: {}            # "Run workflow" button (also in the GitHub mobile app)
 
 concurrency:
@@ -21,7 +21,7 @@ permissions:
 jobs:
   run:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 75
     env:
       TZ: Asia/Kolkata             # same timezone as the laptop (daily limit counts "today" in IST)
     steps:
@@ -74,7 +74,8 @@ jobs:
           DATA_DIR: ${{ github.workspace }}/data
           RESUMES_DIR: ${{ github.workspace }}/resumes
           DAILY_EMAIL_LIMIT: ${{ vars.DAILY_EMAIL_LIMIT || '30' }}
-          DAILY_RUN_MINUTES: ${{ vars.DAILY_RUN_MINUTES || '35' }}
+          DAILY_RUN_MINUTES: ${{ vars.DAILY_RUN_MINUTES || '55' }}
+          SEARCH_MIN_INTERVAL_SEC: "12"     # each run gets a fresh IP, so a slightly faster pace is safe
         run: python run.py --daily
 
       - name: Save database to this repo

@@ -40,3 +40,17 @@ def test_recipient_cannot_be_edited(tmp_path):
     eid = d.save_email(jid, "careers@acme.com", None, "s", "b", "/nonexistent.pdf")
     with pytest.raises(ValueError, match="can't be changed"):
         p.edit_email(eid, recipient="other@evil.com", subject="s", body="b", attachment_key="AI_ML.pdf")
+
+
+def test_auto_draft_skips_recipient_emailed_recently(tmp_path):
+    """No Gemini call is spent on a draft the duplicate check would block anyway."""
+    p, d, jid = make(tmp_path)
+    jid2, _ = d.upsert_job(dict(source="search:naukri", external_id="u2", company="Acme", title="AI Engineer",
+                                location="Pune", url="https://y"))
+    d.set_job_status(jid2, dbm.PENDING)
+    eid = d.save_email(jid, "careers@acme.com", None, "s", "b", "/nonexistent.pdf")
+    d.update_email(eid, status="sent", sent_at=dbm.now())
+    d.add_recruiter(jid2, email="careers@acme.com", verification="verified_on_page", source_url="https://acme.com",
+                    kind="careers_inbox")
+    p.draft_email = lambda *a, **k: pytest.fail("must not draft a duplicate")
+    assert p.auto_draft(jid2) is None

@@ -397,7 +397,7 @@ def run_daily(s: Settings) -> int:
             report.errors.append(f"{name} failed: {type(ex).__name__}: {ex}")
 
     def jobs() -> None:
-        stop = until(0.5)
+        stop = until(0.40)
         while not stop.is_set():
             rep = p.run_pass(stop)
             report.new_jobs += rep.new_jobs
@@ -406,14 +406,14 @@ def run_daily(s: Settings) -> int:
                 break
 
     def startups() -> None:
-        rep = sp.scan(until(0.75))
+        rep = sp.scan(until(0.52))
         report.new_startups += rep.new_startups
         report.startup_matches += rep.matches
 
     def missing_emails() -> None:
-        stop = until(0.92)
-        sp.find_missing_emails(stop)
-        p.find_missing_emails(stop)
+        # the backlog of good matches without an email is where most extra drafts come from: give it real time
+        sp.find_missing_emails(until(0.62))
+        p.find_missing_emails(until(0.92))
 
     def fill_drafts() -> None:
         """Write drafts for good matches that have an email but no draft yet (only as many as can be used)."""

@@ -288,6 +288,9 @@ class Pipeline:
                                       name=c.name, designation=c.designation, linkedin=c.linkedin,
                                       evidence=c.evidence, kind=c.kind, domain_match=c.domain_match)
             recs = self.db.get_recruiters(job_id)
+            dom = domain or job.get("company_domain")
+            if deep and dom and not any(r["email"] for r in recs):
+                recs = self._website_contacts(job_id, job, dom) or recs
             n_email = sum(1 for r in recs if r["email"])
             self.db.conn.execute("UPDATE jobs SET contacts_searched=? WHERE id=?",
                                  (f"{'deep' if deep else 'quick'} {dbm.now()}", job_id))
@@ -296,9 +299,42 @@ class Pipeline:
                        f"{n_email} with email", "good" if n_email else "info", job_id)
             return recs
 
+    # kinds from a company website that are fine for a job application (general info@ inboxes are not:
+    # for an established company they rarely reach recruiting)
+    SITE_KINDS = {"careers_inbox": "careers_inbox", "recruiter": "recruiter", "founder": "founder",
+                  "team_member": "team_member"}
+
+    def _website_contacts(self, job_id: int, job: dict, domain: str) -> list[dict] | None:
+        """Read careers / contact pages on the company's own site (no Gemini). Returns the updated contacts."""
+        from .search.site_emails import crawl_site_emails
+        try:
+            emails, msg = crawl_site_emails(self.fetcher, domain, job["company"], max_pages=6)
+        except Exception as e:                       # network trouble must not stop the search
+            log.warning("Website crawl failed for %s: %s", domain, e)
+            return None
+        added = 0
+        for e in emails:
+            kind = self.SITE_KINDS.get(e.kind)
+            if not kind:
+                continue
+            self.db.add_recruiter(job_id, email=e.email, verification="verified_on_page", source_url=e.page_url,
+                                  name=e.name, designation=(e.role or kind.replace("_", " ").title())
+                                  + " (company website)", evidence=e.context[:300], kind=kind, domain_match=True)
+            added += 1
+        self.event(f"Company website {domain} for {job['company']}: {msg}, {added} usable", "muted", job_id)
+        return self.db.get_recruiters(job_id)
+
     def find_missing_emails(self, stop: threading.Event) -> tuple[int, int]:
-        """Deep email search for every match that has no email contact yet. Returns (searched, found)."""
-        jobs = [j for j in self.db.list_jobs([dbm.PENDING]) if not j["emails_found"]]
+        """Deep email search for every match that has no email contact yet, best matches first.
+        Matches deep-searched in the last 7 days without success are skipped. Returns (searched, found)."""
+        from datetime import datetime, timedelta
+        retry_before = (datetime.now() - timedelta(days=7)).isoformat(timespec="seconds")
+
+        def due(j: dict) -> bool:
+            last = (self.db.get_job(j["id"]).get("contacts_searched") or "").split(" ")
+            return not (last[0] == "deep" and len(last) > 1 and last[-1] >= retry_before)
+
+        jobs = [j for j in self.db.list_jobs([dbm.PENDING]) if not j["emails_found"] and due(j)]
         searched = found = 0
         self.event(f"Email search started for {len(jobs)} matches without an email.")
         for j in jobs:
@@ -346,8 +382,16 @@ class Pipeline:
         e = self.db.latest_email_for_job(job_id)
         if e and e["status"] in ("draft", "sent", dbm.GMAIL_DRAFT):
             return e
-        rec = self.best_recipient(self.db.get_recruiters(job_id))
-        return self.draft_email(job_id, rec) if rec else None
+        recs = self.db.get_recruiters(job_id)
+        job = self.db.get_job(job_id)
+        ok = [r for r in recs if r["email"] and not self.duplicate_reason(job, r["email"])]
+        rec = self.best_recipient(ok)
+        if not rec:
+            if any(r["email"] for r in recs):        # emails exist but all were contacted recently: save the Gemini call
+                self.event(f"Not drafted ({job['company']}): every contact was emailed in the last "
+                           f"{self.s.duplicate_window_days} days", "muted", job_id)
+            return None
+        return self.draft_email(job_id, rec)
 
     def draft_email(self, job_id: int, recruiter: dict, attachment_key: str | None = None) -> dict:
         with self._lock:

@@ -364,10 +364,12 @@ class StartupPipeline:
         if not self.s.auto_draft:
             return None
         e = self.db.latest_startup_email(startup_id)
-        recs = self.db.get_startup_contacts(startup_id)
-        rec = best_startup_recipient(recs)
         if e and e["status"] in ("sent", dbm.GMAIL_DRAFT):
             return e
+        st = self.db.get_startup(startup_id)
+        recs = [r for r in self.db.get_startup_contacts(startup_id)
+                if not (r.get("email") and self.duplicate_reason(st, r["email"]))]   # don't draft what can't be sent
+        rec = best_startup_recipient(recs)
         if e and e["status"] == "draft":
             current = next((r for r in recs if r["email"] == e["recipient"]), None)
             upgrade = (current and rec and rec["email"] != current["email"] and current.get("kind") != "user_provided"

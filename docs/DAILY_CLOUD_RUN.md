@@ -1,6 +1,6 @@
 # Daily cloud run (GitHub Actions, free) — drafts in your Gmail
 
-Every afternoon (14:00 IST, just after the Gemini free quota resets at 13:30 IST) GitHub runs the agent for you, even with your laptop off:
+Every afternoon (13:47 IST, just after the Gemini free quota resets at 13:30 IST) GitHub runs the agent for you, even with your laptop off:
 
 1. checks which drafts from earlier runs you **sent** or **deleted** in Gmail,
 2. searches jobs and recently funded startups, scores them, finds recruiter emails,
@@ -74,7 +74,7 @@ Private repo → **Settings → Secrets and variables → Actions → New reposi
 Copy a file's contents without printing it: `xclip -selection clipboard < credentials/token.json`
 (or open the file in a text editor and copy all). GitHub encrypts secrets and hides them in logs.
 
-Optional, same page → **Variables** tab: `DAILY_EMAIL_LIMIT` (default 30), `DAILY_RUN_MINUTES` (default 35).
+Optional, same page → **Variables** tab: `DAILY_EMAIL_LIMIT` (default 30), `DAILY_RUN_MINUTES` (default 55 in the workflow).
 
 ### 6. Test it
 Private repo → **Actions → Daily job agent → Run workflow**. After ~40 min you should have the summary email and
@@ -93,13 +93,30 @@ Now `run.py` pulls the cloud's latest database when the dashboard starts and pus
 
 ---
 
+### 8. Start it every day (Cloudflare cron, free)
+GitHub's own `schedule:` trigger does not fire reliably for private repos on a free account, so a tiny
+Cloudflare Worker presses **Run workflow** every day instead (`deploy/cloudflare/worker.js`).
+
+1. **Token that can only start this workflow:** GitHub → Settings → Developer settings → Personal access tokens →
+   **Fine-grained tokens** → Generate new token. Name `cron trigger`, expiration 1 year, *Only select
+   repositories* → `job-agent-runner`, Permissions → Repository → **Actions: Read and write** (nothing else).
+2. <https://dash.cloudflare.com> (free account) → **Workers & Pages → Create → Create Worker** → name
+   `job-agent-cron` → *Deploy* → **Edit code** → replace everything with `deploy/cloudflare/worker.js` → *Deploy*.
+3. Worker → **Settings → Variables and Secrets → Add** → type **Secret**, name `GITHUB_TOKEN`, value = the token.
+4. Worker → **Settings → Trigger events → Add → Cron Triggers** → `17 8 * * *` (08:17 UTC = **13:47 IST**).
+5. Test: the cron trigger list has a way to run it once, or wait for 13:47 — a run appears under **Actions**
+   in `job-agent-runner`. Failures show in the Worker's **Logs**.
+
+Run length: each run is capped at `DAILY_RUN_MINUTES` (55 by default) so one run a day stays inside the free
+2,000 Actions minutes a month; avoid more than a few extra manual runs per month.
+
 ## Daily routine
 * Read the summary email → open **Gmail → Drafts** → review → **Send** or delete. That's it.
 * Want details? Start the dashboard on the laptop: everything the cloud found is there.
 * Drafts created by the cloud show *"In Gmail drafts"* in the dashboard — send or edit those in Gmail.
 
 ## Good to know / troubleshooting
-* **Don't use the dashboard during the daily run (~14:00–14:45 IST).** If it's running, the dashboard opens
+* **Don't use the dashboard during the daily run (~13:45–14:50 IST).** If it's running, the dashboard opens
   **read-only** with a banner. If laptop and cloud both changed the database, it also opens read-only and the
   banner tells you which command keeps which copy (a database file can't be merged).
 * **Rescue branch:** if the laptop pushed while a run was going, the run saves its data to a `rescue-<id>` branch
