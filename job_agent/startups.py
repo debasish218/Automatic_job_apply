@@ -389,6 +389,7 @@ class StartupPipeline:
             fit = StartupFit(**{k: v for k, v in st["fit"].items() if k in StartupFit.model_fields})
             if attachment_key and attachment_key in self.p.resume.variants:
                 fit.best_resume = attachment_key
+            fit.best_resume = self.p.resume.pick(fit.best_resume, " ".join(fit.likely_roles or []))
             self.p.status_text = f"Writing email to {st['name']}"
             d = self.p._gemini(write_outreach, self.p.gemini, self.p.resume, st, fit, self.s.candidate_experience,
                                contact.get("name"))

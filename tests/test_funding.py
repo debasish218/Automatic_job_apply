@@ -112,3 +112,15 @@ def test_skip_headlines_about_known_startups():
     assert mentions_known("Bharat Semi raises $24 mn for AI sensors", known)
     assert mentions_known("India's Humyn Labs raises $47M in Series A", known)
     assert not mentions_known("Funding roundup: 12 Indian startups raised $80M this week", known)
+
+
+def test_removed_resume_falls_back_to_closest_version():
+    from pathlib import Path
+    from job_agent.resume import ResumeBundle
+    v = {k: type("V", (), {"path": Path(k)})() for k in ("Gen_AI.pdf", "machine_learning.pdf", "computer_vision.pdf")}
+    b = ResumeBundle(profile=None, variants=v)
+    assert b.pick("Gen_AI.pdf", "anything") == "Gen_AI.pdf"                    # still there: unchanged
+    assert b.pick("AI_ML.pdf", "Machine Learning Engineer") == "machine_learning.pdf"
+    assert b.pick("AI_ML.pdf", "Computer Vision Engineer") == "computer_vision.pdf"
+    assert b.pick("AI_ML.pdf", "Generative AI Engineer") == "Gen_AI.pdf"
+    assert b.pick("AI_ML.pdf", "AI/ML Engineer") == "Gen_AI.pdf"

@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -63,6 +64,18 @@ class ResumeVariant:
 class ResumeBundle:
     profile: ResumeProfile
     variants: dict[str, ResumeVariant]
+
+    def pick(self, key: str | None, title: str = "") -> str:
+        """The resume version to attach. A version chosen earlier may since have been removed from the resumes
+        folder: then use the remaining version whose name best matches the role title (first one on a tie)."""
+        if key in self.variants:
+            return key
+        words = [w for w in re.split(r"[^a-z]+", title.lower()) if w]
+
+        def overlap(k: str) -> int:
+            parts = [t for t in re.split(r"[^a-z]+", Path(k).stem.lower()) if t]
+            return sum(1 for t in parts if any(w.startswith(t) or t.startswith(w) for w in words))
+        return max(self.variants, key=overlap)
 
     def variant_summary(self) -> str:
         return "\n".join(f"- {k}: {v.text.split('SKILLS')[0][-600:].strip()}" for k, v in self.variants.items())

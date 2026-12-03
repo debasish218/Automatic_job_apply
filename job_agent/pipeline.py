@@ -401,6 +401,7 @@ class Pipeline:
                             required_min_years=job.get("min_years"))
             if attachment_key and attachment_key in self.resume.variants:
                 m.best_resume = attachment_key
+            m.best_resume = self.resume.pick(m.best_resume, job["title"])     # the chosen version may be gone
             self.status_text = f"Writing email: {job['title']} @ {job['company']}"
             d = self._gemini(write_email, self.gemini, self.resume, job, m, self.s.candidate_experience,
                              recruiter.get("name"))

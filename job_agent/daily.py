@@ -228,6 +228,8 @@ def push_drafts(db: dbm.Database, p, sp, gmail, budget: int, report: DailyReport
             say(f"  · not drafted ({d['name']}): {dup}")
             continue
         att = resolve_attachment(d["attachment"], p.s.resumes_dir)
+        if not att.exists() and p.resume and p.resume.variants:      # that resume version was removed: use the closest
+            att = p.resume.variants[p.resume.pick(att.name, d.get("role") or "")].path
         if not att.exists():
             report.errors.append(f"Resume file missing for {d['name']}: {att.name}")
             continue
