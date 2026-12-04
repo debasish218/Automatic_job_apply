@@ -6,7 +6,7 @@
 //   1. Workers & Pages -> Create -> Worker -> paste this file -> Deploy
 //   2. Settings -> Variables and Secrets -> add Secret  GITHUB_TOKEN  (fine-grained token:
 //      only the job-agent-runner repo, permission "Actions: Read and write")
-//   3. Settings -> Triggers -> Cron Triggers -> add  17 8 * * *   (08:17 UTC = 13:47 IST)
+//   3. Settings -> Triggers -> Cron Triggers -> add  15 10 * * *   (10:15 UTC = 15:45 IST)
 //
 // The Worker has no public endpoint: visiting its URL does nothing.
 

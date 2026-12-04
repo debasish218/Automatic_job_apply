@@ -1,6 +1,6 @@
 # Daily cloud run (GitHub Actions, free) — drafts in your Gmail
 
-Every afternoon (13:47 IST, just after the Gemini free quota resets at 13:30 IST) GitHub runs the agent for you, even with your laptop off:
+Every afternoon (15:45 IST, after the Gemini free quota resets at 13:30 IST) GitHub runs the agent for you, even with your laptop off:
 
 1. checks which drafts from earlier runs you **sent** or **deleted** in Gmail,
 2. searches jobs and recently funded startups, scores them, finds recruiter emails,
@@ -103,8 +103,8 @@ Cloudflare Worker presses **Run workflow** every day instead (`deploy/cloudflare
 2. <https://dash.cloudflare.com> (free account) → **Workers & Pages → Create → Create Worker** → name
    `job-agent-cron` → *Deploy* → **Edit code** → replace everything with `deploy/cloudflare/worker.js` → *Deploy*.
 3. Worker → **Settings → Variables and Secrets → Add** → type **Secret**, name `GITHUB_TOKEN`, value = the token.
-4. Worker → **Settings → Trigger events → Add → Cron Triggers** → `17 8 * * *` (08:17 UTC = **13:47 IST**).
-5. Test: the cron trigger list has a way to run it once, or wait for 13:47 — a run appears under **Actions**
+4. Worker → **Settings → Trigger events → Add → Cron Triggers** → `15 10 * * *` (10:15 UTC = **15:45 IST**).
+5. Test: the cron trigger list has a way to run it once, or wait for 15:45 — a run appears under **Actions**
    in `job-agent-runner`. Failures show in the Worker's **Logs**.
 
 Run length: each run is capped at `DAILY_RUN_MINUTES` (55 by default) so one run a day stays inside the free
@@ -116,7 +116,7 @@ Run length: each run is capped at `DAILY_RUN_MINUTES` (55 by default) so one run
 * Drafts created by the cloud show *"In Gmail drafts"* in the dashboard — send or edit those in Gmail.
 
 ## Good to know / troubleshooting
-* **Don't use the dashboard during the daily run (~13:45–14:50 IST).** If it's running, the dashboard opens
+* **Don't use the dashboard during the daily run (~15:45–16:50 IST).** If it's running, the dashboard opens
   **read-only** with a banner. If laptop and cloud both changed the database, it also opens read-only and the
   banner tells you which command keeps which copy (a database file can't be merged).
 * **Rescue branch:** if the laptop pushed while a run was going, the run saves its data to a `rescue-<id>` branch
