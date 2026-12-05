@@ -77,3 +77,39 @@ def extract_min_years(text: str) -> tuple[float | None, str | None]:
                 if best is None or yrs < best[0]:
                     best = (yrs, snippet)
     return (best[0], best[1]) if best else (None, None)
+
+
+# LinkedIn tags almost every junior role "Entry level role": that tag says nothing about the experience asked for.
+_LINKEDIN_LEVEL_TAG = re.compile(r"(full-time|part-time|contract|temporary)?\s*entry level role", re.I)
+_FRESHER_RE = re.compile(r"\b(freshers?|fresh graduates?|graduate engineer trainee|0\s*(?:-|–|to)\s*1\s*(?:years?|yrs?))\b",
+                         re.I)
+_RANGE_RE = re.compile(r"(\d{1,2}(?:\.\d)?)\s*(?:-|–|—|to)\s*(\d{1,2}(?:\.\d)?)\s*(?:\+\s*)?(?:years?|yrs?)", re.I)
+
+
+def entry_level_reason(text: str) -> str | None:
+    """Entry-level / fresher roles (upper end of the experience range at most 1 year). The user skips these
+    except at strong employers, which are large companies that are rejected anyway."""
+    t = _LINKEDIN_LEVEL_TAG.sub(" ", text or "")
+    best_max = None
+    for sentence in re.split(r"(?<=[.;\n•])\s+", t):
+        if not _EXP_CONTEXT.search(sentence):
+            continue
+        for m in _RANGE_RE.finditer(sentence):
+            lo, hi = float(m.group(1)), float(m.group(2))
+            if hi >= lo and (best_max is None or hi > best_max):
+                best_max = hi
+    if best_max is not None:
+        return f"entry-level role (0-{best_max:g} years)" if best_max <= 1 else None
+    m = _FRESHER_RE.search(t)
+    return f"entry-level role ('{m.group(0)}')" if m else None
+
+
+def title_min_years(title: str) -> float | None:
+    """'AI Engineer (LLMs, 5-7 yrs)' -> 5.0. In a job title a year range always means experience."""
+    best = None
+    for pat in _YEARS_PATTERNS:
+        for m in pat.finditer(title or ""):
+            yrs = float(m.group(1))
+            if yrs <= 25 and (best is None or yrs < best):
+                best = yrs
+    return best

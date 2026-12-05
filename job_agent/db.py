@@ -174,7 +174,7 @@ MIGRATIONS = {
     "jobs": [("site", "TEXT"), ("snippet", "TEXT"), ("company_domain", "TEXT"), ("page_status", "TEXT"),
              ("contacts_searched", "TEXT")],
     "recruiters": [("evidence", "TEXT"), ("kind", "TEXT"), ("domain_match", "INTEGER")],
-    "analyses": [("model", "TEXT")],
+    "analyses": [("model", "TEXT"), ("verified", "INTEGER")],     # verified: Gemini double-checked it
     "emails": [("model", "TEXT"), ("attachment_filename", "TEXT"), ("gmail_draft_id", "TEXT"),
                ("gmail_thread_id", "TEXT")],
     "startup_emails": [("gmail_draft_id", "TEXT"), ("gmail_thread_id", "TEXT")],
@@ -281,11 +281,11 @@ class Database:
         self.conn.execute(
             """INSERT OR REPLACE INTO analyses (job_id, score, matching_skills, missing_skills, required_experience,
                 experience_comparison, experience_gap, relevance, recommendation, reasoning, best_resume,
-                company_highlights, created_at, model) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                company_highlights, created_at, model, verified) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (job_id, a["score"], json.dumps(a["matching_skills"]), json.dumps(a["missing_skills"]),
              a["required_experience"], a["experience_comparison"], int(a["experience_gap"]), a["relevance"],
              a["recommendation"], a["reasoning"], a["best_resume"], json.dumps(a.get("company_highlights", [])),
-             now(), a.get("model")))
+             now(), a.get("model"), int(bool(a.get("verified")))))
         self.conn.commit()
 
     def get_analysis(self, job_id: int) -> dict | None:
@@ -296,6 +296,7 @@ class Database:
         for k in ("matching_skills", "missing_skills", "company_highlights"):
             d[k] = json.loads(d[k] or "[]")
         d["experience_gap"] = bool(d["experience_gap"])
+        d["verified"] = bool(d.get("verified"))
         return d
 
     # ---------------------------------------------------------------- recruiters
@@ -454,7 +455,7 @@ class Database:
     # ---------------------------------------------------------------- dashboard queries
     def list_jobs(self, statuses: list[str] | None = None, limit: int = 500) -> list[dict]:
         q = """SELECT j.id, j.company, j.title, j.location, j.url, j.site, j.source, j.status, j.status_reason,
-                      j.experience_req, j.discovered_at, a.score, a.recommendation, a.best_resume,
+                      j.experience_req, j.discovered_at, a.score, a.recommendation, a.best_resume, a.verified,
                       (SELECT COUNT(*) FROM recruiters r WHERE r.job_id=j.id) AS contacts,
                       (SELECT COUNT(*) FROM recruiters r WHERE r.job_id=j.id AND r.email IS NOT NULL) AS emails_found,
                       (SELECT e.status FROM emails e WHERE e.job_id=j.id ORDER BY e.id DESC LIMIT 1) AS email_status

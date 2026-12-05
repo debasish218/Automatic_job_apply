@@ -1,20 +1,21 @@
-"""Recruiter / HR contact discovery via web search + Gemini, with literal-evidence validation.
+"""Recruiter / HR contact discovery via web search and the company's own pages. No LLM.
 
-Rules enforced in code (not just in the prompt):
-- An email is kept only if it literally appears in the text of the source it is attributed to.
+Rules:
+- An email is kept only if it literally appears in a search snippet or a fetched page.
+- It must belong to the company: the company's domain, a domain named after the company, an address printed in the
+  job posting itself, or a free-mail address printed next to the company name and a hiring phrase.
 - Data-broker sites (which publish inferred/guessed addresses) are excluded entirely.
 - Masked or pattern addresses (e.g. j***@x.com, {first}.{last}@x.com) are rejected.
+Gemini double-checks the chosen address later, together with the job, before any draft is written.
 """
 from __future__ import annotations
 
 import logging
 import re
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 
-from pydantic import BaseModel, Field
-
-from ..gemini_client import GeminiClient
-from ..recruiter import EMAIL_RE, classify, classify_startup
+from ..recruiter import EMAIL_RE, classify_startup, is_legal_contact
 from .fetch import PageFetcher, host_of, is_data_broker, is_never_fetch
 from .searx import SearxClient, SearxError
 
@@ -50,52 +51,59 @@ class FoundContact:
     domain_match: bool | None
 
 
-class ContactOut(BaseModel):
-    name: str = Field(description="Person name, or empty for a shared inbox")
-    designation: str = Field(description="Role/title as stated, or empty")
-    email: str = Field(description="Email exactly as written in the source, or empty")
-    linkedin_url: str = Field(description="LinkedIn profile URL exactly as given in the sources, or empty")
-    source_id: int
-    evidence_quote: str = Field(description="Short verbatim quote from that source supporting this contact")
-    kind: str = Field(description="recruiter | founder | hr_inbox | careers_inbox | job_post_contact | other")
-    works_at_company: bool = Field(description="True only if the source clearly ties this contact to the company")
-    relevant_to_role: bool = Field(default=True, description="False if the source shows this person/inbox hires for a "
-                                   "clearly different function (finance, accounting, sales, HR ops, non-tech "
-                                   "trainees, a different country only). True for tech/engineering/AI hiring or "
-                                   "general recruiting/careers inboxes")
+STARTUP_NOTE = ""        # kept for compatibility; contacts are no longer chosen by an LLM
+
+# Hosts that are never a company's own website (news, social, databases, job boards).
+NOT_COMPANY_SITE = re.compile(
+    r"linkedin|facebook|twitter|x\.com|instagram|youtube|crunchbase|tracxn|wikipedia|inc42|yourstory|entrackr|"
+    r"economictimes|indiatimes|techcrunch|medium\.com|glassdoor|ambitionbox|naukri|zaubacorp|tofler|pitchbook|"
+    r"cbinsights|google\.|vccircle|moneycontrol|business-standard|livemint|thehindu|prnewswire|github\.com|"
+    r"wellfound|angel\.co|ycombinator|f6s|apollo|rocketreach|zoominfo|owler|startupindia|dealroom|indeed|foundit|"
+    r"shine\.com|hirist|iimjobs|cutshort|instahyre|lever\.co|greenhouse\.io|ashbyhq|myworkdayjobs|smartrecruiters|"
+    r"timesjobs|monster|internshala|apna\.co|workindia|quikr|justdial|indiamart|reddit|quora", re.I)
+HIRING_NEAR_RE = re.compile(r"resume|\bcv\b|apply|hiring|career|job|opening|recruit|talent|hr\b|send|share|"
+                            r"mail (us|your)|reach out|interested candidates", re.I)
+OTHER_FUNCTION_RE = re.compile(r"accounting|finance|\bca\b|chartered|sales|telecall|voice process|bpo|nurse|"
+                               r"pharma|teacher|faculty|driver|warehouse|delivery boy|customer support|tele ?sales",
+                               re.I)
 
 
-class ContactsOut(BaseModel):
-    company_domain: str = Field(description="Company's official web domain if evident from sources, else empty")
-    contacts: list[ContactOut]
+def _key(name: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", (name or "").lower())
 
 
-PROMPT = """Identify recruiting contacts for a job application. Company: "{company}". Job: "{title}" ({location}).
-Known company website (may be empty): {domain_hint}
-
-From the SOURCES below, list people or inboxes useful for applying: recruiters, talent acquisition,
-HR/hiring inboxes, careers inboxes, and contacts named in the job post.
-STRICT RULES:
-- Use only what is written in the sources. Never construct or guess an email address.
-- Copy emails exactly as written. Ignore masked addresses (with * or ...), privacy/legal/support/sales emails,
-  and emails of other companies.
-- A person without an email is still useful if the source shows their name + recruiting role at this company
-  (e.g. a LinkedIn result titled "Name - Talent Acquisition - {company}"). Give their linkedin_url if present.
-- works_at_company must be false unless the source clearly connects the contact to {company}.
-- relevant_to_role must be false when the source shows the contact recruiting for an unrelated function
-  (e.g. "hiring CA trainees for Accounting & Finance") — this job is a technical AI/ML role.
-- Max 8 contacts, most relevant first (India-based recruiters first).
-{startup_note}
-SOURCES:
-{sources}
-"""
+def name_matches_host(company: str, host: str) -> bool:
+    """Is this host plausibly the company's own website? (its first label contains the company name)"""
+    key = _key(re.sub(r"\b(private|pvt|limited|ltd|llp|inc|technologies|technology|solutions|labs?|india|"
+                      r"software|systems|services|consulting|group|ai)\b\.?", " ", (company or "").lower()))
+    first = _key((company or "").split()[0]) if (company or "").split() else ""
+    label = _key(host.split(".")[0] if not host.startswith("www.") else host.split(".")[1])
+    if not label or len(label) < 3:
+        return False
+    return bool((key and len(key) >= 3 and (key in label or (len(label) >= 4 and label in key)))
+                or (len(first) >= 4 and first == label))
 
 
-STARTUP_NOTE = """- This is a recently funded early-stage startup the candidate wants to contact about AI/ML engineering roles.
-  Founders, co-founders, CTO / CEO, hiring or careers inboxes and general team inboxes (hello@, team@, contact@)
-  are all useful here. Use kind "founder" for founders / CXOs, "careers_inbox" for careers/jobs/HR inboxes and
-  "general_inbox" for general inboxes (hello@, info@, contact@, team@).
-"""
+def email_domain_is_company(company: str, email_domain: str) -> bool:
+    """Stricter than name_matches_host, for an email when the company's website is not known: the domain must BE
+    the company name (plus a common suffix like 'ai' or 'tech'), not merely contain it — 'Sia' must not accept
+    siasgroupco.com or sia-partners.com."""
+    key = _key(re.sub(r"\b(private|pvt|limited|ltd|llp|inc|technologies|technology|solutions|labs?|india|"
+                      r"software|systems|services|consulting|group|co)\b\.?", " ", (company or "").lower()))
+    label = _key(email_domain.split(".")[0])
+    if len(key) < 3 or not label:
+        return False
+    return label in {key, key + "ai", key + "tech", key + "labs", key + "india", key + "hq", key + "inc",
+                     key + "global", key + "io", key + "app", "get" + key, "try" + key, "hello" + key}
+
+
+def pick_company_site(name: str, results) -> str | None:
+    """Choose the company's own domain from search results: the host must contain the company name."""
+    for r in results:
+        h = host_of(r.url)
+        if h and not NOT_COMPANY_SITE.search(h) and name_matches_host(name, h):
+            return h.removeprefix("www.")
+    return None
 
 
 def _email_contexts(text: str, width: int = 220, limit: int = 6) -> str:
@@ -117,7 +125,7 @@ def company_domain_from_url(url: str | None) -> str | None:
 
 
 class ContactFinder:
-    def __init__(self, searx: SearxClient, fetcher: PageFetcher, gemini: GeminiClient, max_pages: int = 4):
+    def __init__(self, searx: SearxClient, fetcher: PageFetcher, gemini=None, max_pages: int = 4):
         self.searx = searx
         self.fetcher = fetcher
         self.gemini = gemini
@@ -176,6 +184,8 @@ class ContactFinder:
                     continue
                 seen.add(r.url)
                 sources.append(Source(len(sources), r.url, r.title, r.snippet))
+        if not domain_hint:                           # the company's own site may be among the results
+            domain_hint = pick_company_site(company, [SimpleNamespace(url=s.url) for s in sources])
         # The company's own careers/contact pages (no search query needed; robots.txt respected)
         for u in self._direct_pages(domain_hint):
             if u in seen:
@@ -208,75 +218,54 @@ class ContactFinder:
                 s.fetched = True
         if not sources:
             return [], domain_hint, queries
+        return self._select(company, sources, domain_hint, job_url, startup), domain_hint, queries
 
-        listing = "\n\n".join(f"[{s.sid}] URL: {s.url}\nTITLE: {s.title}\nSNIPPET: {s.snippet}"
-                              + (f"\nPAGE EXCERPTS WITH EMAILS: {s.page_text}" if s.page_text else "")
-                              for s in sources)[:30000]
-        out = self.gemini.generate_json(PROMPT.format(company=company, title=title, location=location,
-                                                      domain_hint=domain_hint or "unknown", sources=listing,
-                                                      startup_note=STARTUP_NOTE if startup else ""),
-                                        ContactsOut, temperature=0, task="light")
-        domain = (out.company_domain or domain_hint or "").lower().removeprefix("www.") or None
-        return self._validate(out, sources, domain, startup), domain, queries
-
-    def _validate(self, out: ContactsOut, sources: list[Source], domain: str | None,
-                  startup: bool = False) -> list[FoundContact]:
-        kind_of = classify_startup if startup else classify
-        by_id = {s.sid: s for s in sources}
-        result: list[FoundContact] = []
-        seen_keys = set()
-        for c in out.contacts:
-            src = by_id.get(c.source_id)
-            if not src or not c.works_at_company:
-                continue
+    def _select(self, company: str, sources: list[Source], domain: str | None, job_url: str,
+                startup: bool = False) -> list[FoundContact]:
+        """Every address literally present in the sources that clearly belongs to this company, ranked:
+        careers / HR / jobs inboxes and addresses printed in the posting first, general inboxes (info@) last."""
+        result: dict[str, FoundContact] = {}
+        for src in sources:
             text = src.text
-            email = (c.email or "").strip().strip(".").lower() or None
-            if email:
-                if "*" in email or "{" in email or not EMAIL_RE.fullmatch(email):
-                    email = None
-                elif email not in text.lower():
-                    log.info("Dropped email %s: not literally present in source %s", email, src.url)
-                    email = None
-                elif kind_of(email) is None:
-                    email = None
-            linkedin = (c.linkedin_url or "").strip() or None
-            if linkedin and not any(linkedin.rstrip("/") == s.url.rstrip("/") for s in sources):
-                linkedin = src.url if "linkedin.com/in/" in src.url else None
-            if not email and not linkedin:
-                continue
-            if not c.name and not email:
-                continue
-            key = email or linkedin
-            if key in seen_keys:
-                continue
-            seen_keys.add(key)
-            evidence = c.evidence_quote.strip()
-            if _norm(evidence) not in _norm(text):
-                evidence = (src.snippet or src.title)[:300]
-            if email:
+            in_posting = src.sid == 0 and src.url == job_url and src.title.startswith("Job posting")
+            for m in EMAIL_RE.finditer(text):
+                email = m.group(0).strip(".").lower()
+                if "*" in email or "{" in email or email.endswith((".png", ".jpg", ".svg", ".gif", ".webp")):
+                    continue
+                kind = classify_startup(email)
+                if kind is None:
+                    continue                                    # noreply@, privacy@, sales@, support@ …
+                ctx = " ".join(text[max(0, m.start() - 160): m.end() + 80].split())
+                if is_legal_contact(src.url, ctx):
+                    continue                                    # privacy / grievance officer, terms page
+                ed = email.split("@")[1]
+                dm = bool(domain and (ed == domain or ed.endswith("." + domain) or domain.endswith("." + ed)))
+                named = email_domain_is_company(company, ed)
+                free = ed in FREE_MAIL
+                if not (dm or named or in_posting):
+                    mentions = _key(company)[:12] in _key(ctx) if _key(company) else False
+                    if not (free and mentions and HIRING_NEAR_RE.search(ctx)):
+                        continue                                # another company's address
+                if in_posting:
+                    k = "job_post_contact"
+                elif kind == "careers_inbox":
+                    k = "careers_inbox"
+                elif kind == "general_inbox":
+                    k = "general_inbox"
+                elif re.match(r"^(ceo|cto|coo|founders?|co-?founders?)$", email.split("@")[0]):
+                    k = "founder"
+                else:
+                    k = "recruiter" if HIRING_NEAR_RE.search(ctx) else "team_member"
+                if OTHER_FUNCTION_RE.search(ctx) and k != "general_inbox":
+                    k = "other_function"
                 verification = "verified_on_page" if (src.fetched and email in src.page_text.lower()) \
                     else "search_snippet"
-            else:
-                verification = "linkedin_search_result" if "linkedin.com" in src.url else "search_snippet"
-            dm = None
-            if email:
-                ed = email.split("@")[1]
-                dm = bool(domain and (ed == domain or ed.endswith("." + domain) or domain.endswith(ed)))
-            kind = c.kind or "other"
-            if startup and email and kind_of(email) == "general_inbox":
-                kind = "general_inbox"
-            elif startup and email and kind_of(email) == "careers_inbox":
-                kind = "careers_inbox"
-            if not c.relevant_to_role:
-                kind = "other_function"
-            if src.sid == 0 and email and src.url == sources[0].url and sources[0].title.startswith("Job posting"):
-                kind = "job_post_contact"
-            elif kind == "job_post_contact":      # only the posting itself can be a job-post contact
-                kind = "careers_inbox" if email and classify(email) == "recruiting_inbox" else "recruiter"
-            result.append(FoundContact(c.name or None, c.designation or None, email, linkedin, src.url, evidence,
-                                       verification, kind, dm))
-        rank = {"job_post_contact": 0, "recruiter": 1, "founder": 1, "hr_inbox": 2, "careers_inbox": 3,
-                "general_inbox": 6}
-        result.sort(key=lambda f: (f.email is None, not f.domain_match if f.email else True,
-                                   rank.get(f.kind, 4)))
-        return result
+                fc = FoundContact(None, None, email, None, src.url, ctx[:300], verification, k,
+                                  dm or named or None)
+                prev = result.get(email)
+                if prev is None or (prev.verification != "verified_on_page" and verification == "verified_on_page"):
+                    result[email] = fc
+        rank = {"job_post_contact": 0, "careers_inbox": 0, "hr_inbox": 0, "recruiter": 1, "founder": 2,
+                "team_member": 3, "general_inbox": 5, "other_function": 9}
+        return sorted(result.values(), key=lambda f: (rank.get(f.kind, 4), not f.domain_match,
+                                                      f.verification != "verified_on_page"))

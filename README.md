@@ -1,8 +1,9 @@
 # AI Job Search & Application Assistant
 
 A manually started, human-in-the-loop assistant with a **web dashboard**. It searches job sites through a
-self-hosted **SearXNG** instance, ranks postings against your resume with **Gemini**, looks for published
-recruiter / HR contacts (with evidence), drafts personalised emails, and sends **only** what you approve.
+self-hosted **SearXNG** instance, short-lists postings with keyword rules (no AI), looks for published
+recruiter / HR contacts (with evidence), lets **Gemini** double-check each short-listed job once, fills in a short
+email template, and sends **only** what you approve.
 
 ![Dashboard — ranked matches](docs/screenshots/dashboard-matches.png)
 
@@ -54,9 +55,16 @@ provider) → resume analysis (cached) → Gmail status → SearXNG status → d
    Hirist, Indeed, Cutshort, Wellfound, Instahyre, iimjobs, company ATS pages) via SearXNG, ~1 query per 20 s
    (search engines block fast automated querying). Each query is not repeated within 24 h.
 2. Only individual posting URLs are kept. Pages are fetched only where robots.txt allows (LinkedIn is never
-   fetched — snippet only). Structured `JobPosting` data is used when present; otherwise Gemini extracts details.
-3. Filters (reason recorded): India, AI/ML title, not senior, minimum experience ≤ 2 years, not stale/closed.
-4. Gemini match → contact search → email draft (when a contact email exists).
+   fetched — snippet only). Structured `JobPosting` data is used when present; otherwise title, company and
+   location are read from the search result's fixed patterns (no AI).
+3. Filters (reason recorded): India, AI/ML title, not senior, minimum experience ≤ 2 years, not entry-level,
+   not stale/closed, and **not a large company / MNC** (Infosys, LTIMindtree, Accenture…: apply on their portals).
+4. Keyword match (no AI): the job's AI/ML skills vs. your resumes' skills → score 0–100; below `MIN_KEYWORD_SCORE`
+   (default 45) the job is dropped. The best resume version is chosen by title and skills.
+5. Email search (no AI): careers@ / hr@ / jobs@ and addresses printed in the posting first, then people at the
+   company, and general inboxes such as info@ only as a last resort.
+6. Only for short-listed jobs **with an email**: one Gemini check of the job (relevance, experience, company size,
+   India) and of the found addresses. If it passes, the email template is filled in.
 
 ### Experience rules (enforced in code)
 | Job asks for | Result |
@@ -66,9 +74,9 @@ provider) → resume analysis (cached) → Gmail status → SearXNG status → d
 | 3+ yrs, internships, trainee roles | skipped |
 
 ### Emails
-* Written by Gemini from recruiter-style instructions (120–180 words: role + experience, 3–5 matching skills,
-  1–2 projects with outcomes, closing). Gemini returns the parts; the app assembles them, so greeting,
-  paragraphs and signature are always on separate lines.
+* Two short templates filled in by code (`job_agent/templates.py`): a job application, and a note to a funded
+  startup. Experience is worked out from `CANDIDATE_START` (YYYY-MM); the skills line lists the skills both the
+  job and your resume mention.
 * Resume attached with a professional name, e.g. `Firstname_Lastname_AI_ML_Engineer_Resume.pdf`.
 * Achievements are only described as the resume states them (no tools/causes added).
 
@@ -84,15 +92,14 @@ provider) → resume analysis (cached) → Gmail status → SearXNG status → d
 The **Funded startups** tab lists AI startups that raised **pre-seed, seed or Series A in the last 30 days**
 (`FUNDING_WINDOW_DAYS`), so you can email them before they post jobs. Press **Find funded startups**:
 1. Funding-news searches via SearXNG (Inc42, Entrackr, YourStory, VCCircle, ET, Moneycontrol, …), past month only.
-2. Gemini extracts each deal from the article: company, what they build, origin (HQ), founded, founders, round,
-   amount, date, investors, use of funds. Only facts written in the article; the company name must appear in it.
+2. The deal is read from the headline and article with rules (company, round, amount, city, founders, investors);
+   round-up articles are skipped. Gemini checks the facts once the startup has an email address.
 3. Rules enforced in code: allowed rounds, date within the window, AI/ML related, and location —
    **Indian companies** (or companies with a team in India) are preferred; **Japan / UAE** companies are kept only
    when the source shows they hire from India; other countries are excluded.
-4. Fit score 0–100 against your resume (product/skill overlap 50%, role relevance 30%, likelihood of hiring you in
-   India 20%; non-Indian HQ −10). Only good fits (≥ `MIN_MATCH_SCORE`) are listed; the rest are under *Filtered out*
-   with the reason.
-5. Contact search (founders, careers / team inboxes, same evidence rules) → cold email draft → you review and send.
+4. Keyword fit (AI product, your skills, India, hiring plans); then contact search (careers inboxes, founders,
+   general inboxes last).
+5. One Gemini check (facts, fit, addresses) → funded-startup template → you review and send.
 
 Clicking a startup shows origin, funding date, round, amount, investors, founders, the news evidence and sources,
 the fit analysis, contacts and the email. The daily send limit and duplicate checks are shared with job emails.
@@ -110,8 +117,8 @@ search result*, *LinkedIn search result* (name/profile, no email), *Added by you
 
 ### Gemini free-tier quotas
 Each Gemini model has its own small daily free quota. Work is spread over a pool of Gemini models
-(heavy: matching/emails, light: extraction); exhausted or overloaded models are skipped until they reset and
-every switch is shown in the Activity tab. When all are exhausted, discovery pauses.
+and Gemini is only used for the final check of short-listed jobs that have an email. When all models are
+exhausted, discovery and email search continue; the checks and drafts wait for the next run.
 
 ## Gmail setup (one time)
 1. Google Cloud Console → enable **Gmail API**; OAuth consent screen → add your address as a **Test user**.

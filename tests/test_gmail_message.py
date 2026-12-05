@@ -5,10 +5,10 @@ import pytest
 
 from job_agent.gmail_client import build_message
 
-RESUME = Path(__file__).resolve().parent.parent / "resumes" / "AI_ML.pdf"
 
-
-def test_message_has_body_and_pdf_attachment():
+def test_message_has_body_and_pdf_attachment(tmp_path):
+    RESUME = tmp_path / "AI_ML.pdf"            # a stand-in file: real resumes are never part of the repo
+    RESUME.write_bytes(b"%PDF-1.4\n% test\n%%EOF\n")
     m = build_message("me@x.com", "hr@acme.com", "ML Engineer – Name", "Hello\nBody", RESUME, "AI_ML.pdf")
     parsed = message_from_bytes(m.as_bytes(), policy=policy.default)
     assert parsed["To"] == "hr@acme.com" and parsed["Subject"] == "ML Engineer – Name"

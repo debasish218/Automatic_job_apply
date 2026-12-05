@@ -214,6 +214,7 @@ def sync_gmail_drafts(db: dbm.Database, gmail, report: DailyReport, say=print) -
 
 def push_drafts(db: dbm.Database, p, sp, gmail, budget: int, report: DailyReport, say=print) -> None:
     """Put the best local drafts into Gmail Drafts, at most `budget`. Re-checks duplicates first."""
+    from .keywords import is_large_company
     from .pipeline import resolve_attachment
     failures = 0
     for d in db.local_drafts():
@@ -226,6 +227,10 @@ def push_drafts(db: dbm.Database, p, sp, gmail, budget: int, report: DailyReport
             dup = sp.duplicate_reason(db.get_startup(d["startup_id"]), d["recipient"])
         if dup:
             say(f"  · not drafted ({d['name']}): {dup}")
+            continue
+        if d["table"] == "emails" and getattr(p.s, "reject_large_companies", True) and is_large_company(d["name"]):
+            db.update_email_row("emails", d["id"], status="skipped")      # written before MNCs were excluded
+            say(f"  · not drafted ({d['name']}): large company / MNC")
             continue
         att = resolve_attachment(d["attachment"], p.s.resumes_dir)
         if not att.exists() and p.resume and p.resume.variants:      # that resume version was removed: use the closest
@@ -349,7 +354,8 @@ def run_daily(s: Settings) -> int:
     else:
         # still put already-written drafts into Gmail (needs no Gemini), then stop
         say(f"✖ Gemini API test FAILED: {r.detail}")
-        report.errors.append(f"Gemini unavailable — nothing searched today: {r.detail}")
+        report.errors.append(f"Gemini unavailable — jobs are searched and short-listed today, and checked + drafted "
+                             f"on the next run: {r.detail}")
     try:
         resume = load_resume_bundle(s.resumes_dir, gemini, s.cache_dir)
     except Exception as ex:
@@ -359,18 +365,6 @@ def run_daily(s: Settings) -> int:
     say(f"✔ Resume: {resume.profile.name} · {len(resume.variants)} versions")
 
     searx = SearxClient(s.searxng_url, s.search_min_interval_sec)
-    if not gemini_ok:
-        p = Pipeline(s, gemini, resume, db, searx, PageFetcher(s.page_user_agent), gmail,
-                     on_event=lambda m, lvl, j: say(f"  [{lvl}] {m}"))
-        p.gmail_ready = False
-        budget = draft_budget(s.daily_email_limit, db.sent_today(), db.pending_gmail_drafts())
-        say(f"• Putting up to {budget} already-written drafts into Gmail")
-        try:
-            push_drafts(db, p, StartupPipeline(p), gmail, budget, report, say)
-        except Exception as ex:
-            log.exception("Pushing drafts failed")
-            report.errors.append(f"Creating Gmail drafts failed: {ex}")
-        return finish(1)
     search_ok, detail = ensure_running(PROJECT_ROOT, searx)
     say(("✔ SearXNG: " if search_ok else "⚠ SearXNG: ") + detail)
     if not search_ok:
@@ -379,6 +373,8 @@ def run_daily(s: Settings) -> int:
     p = Pipeline(s, gemini, resume, db, searx, PageFetcher(s.page_user_agent), gmail,
                  on_event=lambda m, lvl, j: say(f"  [{lvl}] {m}"))
     p.gmail_ready = False            # belt and braces: the pipeline's send() can never send in a daily run
+    if not gemini_ok:
+        p.llm_paused_until = float("inf")   # keyword search and email finding need no Gemini; checks wait
     sp = StartupPipeline(p)
     gemini_out = False
 

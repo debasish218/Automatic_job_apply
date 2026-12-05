@@ -163,6 +163,12 @@ def location_policy(deal: Deal) -> tuple[str, str | None]:
 
 
 def check_deal(c: DealCandidate, window_days: int, today: date | None = None) -> str | None:
+    """Hard rules. A deal read by the keyword rules may have no date: it is kept when it came from a search limited
+    to the past month (extra['recent_search'])."""
+    return _check_deal(c, window_days, today)
+
+
+def _check_deal(c: DealCandidate, window_days: int, today: date | None = None) -> str | None:
     """Apply the hard rules. Returns a rejection reason, or None if the deal is kept."""
     d = c.deal
     today = today or date.today()
@@ -177,6 +183,9 @@ def check_deal(c: DealCandidate, window_days: int, today: date | None = None) ->
         return f"not AI/ML related ({d.sector or 'sector unknown'})"
     fd = c.funding_date
     if fd is None:
+        if c.extra.get("recent_search"):
+            c.region, why = location_policy(d)
+            return why
         return "funding date unknown"
     if fd > today + timedelta(days=2):
         return f"funding date {fd} is in the future"
@@ -220,3 +229,111 @@ def verified_evidence(c: DealCandidate) -> str:
     if q and q.lower() in text.lower():
         return q[:400]
     return f"{c.source_title} — {c.snippet}"[:400]
+
+
+# ---------------------------------------------------------------- rule-based deal reading (no LLM)
+RAISE_VERB = (r"(?:raises?|raised|secures?|secured|bags?|bagged|nets?|netted|lands?|closes?|closed|gets?|picks? up|"
+              r"scores?|mops? up|garners?|snags?|attracts?)")
+_HEADLINE_RE = re.compile(rf"^(?P<pre>.+?)\s+{RAISE_VERB}\b(?P<post>.*)$", re.I)
+ROUNDUP_RE = re.compile(r"roundup|round-up|this week|weekly|funding (report|tracker|news)|list of|\btop \d+|"
+                        r"startups? (raised|funding)|funding (nosedives|jumps|falls|drops|rises)|deals? (tracker|this)|"
+                        r"latest news|news & videos|investors in|\bvs\b", re.I)
+AMOUNT_RE = re.compile(r"(?:US\$|USD|\$|Rs\.?|INR|₹|€|£|¥)\s?[\d.,]+\s?(?:million|mn|m|crore|cr|lakh|k|billion|bn)?\b"
+                       r"|[\d.,]+\s?(?:million|crore|lakh)\s?(?:dollars|rupees)?", re.I)
+ROUND_RE = re.compile(r"pre[- ]?seed|pre[- ]series[- ]a|series[- ]a\b|seed|series[- ][b-h]\b|bridge round|"
+                      r"debt|ipo", re.I)
+AI_RE = re.compile(r"\bai\b|a\.i\.|artificial intelligence|machine learning|\bml\b|\bllms?\b|gen ?ai|generative|"
+                   r"computer vision|deep ?learning|\bnlp\b|agentic|ai agents?|robotics|autonomous|neural|"
+                   r"data science|mlops|\.ai\b|copilot", re.I)
+_STOP_TOKENS = {"startup", "start-up", "startups", "platform", "firm", "company", "maker", "provider", "player",
+                "venture", "brand", "app", "the", "a", "an", "and", "of", "for", "in", "its", "from", "with", "to",
+                "exclusive", "breaking", "update"}
+_FOUNDERS_RE = re.compile(r"(?:founded by|co-?founders?|founder(?: and| &)? ceo|founder)\s+((?:[A-Z][a-z]+ ){1,2}"
+                          r"[A-Z][a-z]+)(?:\s+and\s+((?:[A-Z][a-z]+ ){1,2}[A-Z][a-z]+))?")
+_HIRE_INDIA_RE = re.compile(r"india[^.]{0,120}(hire|hiring|team|engineer|office|talent|r&d|centre|center)|"
+                            r"(hire|hiring|team|engineer|office|talent|r&d|centre|center)[^.]{0,120}india", re.I)
+
+
+def company_from_headline(title: str) -> str | None:
+    """'Bengaluru-based AI startup Acme Labs raises $2M seed' -> 'Acme Labs'"""
+    t = re.sub(r"^[^:]{0,30}:\s*", "", html_unescape(title or "").strip())
+    m = _HEADLINE_RE.match(t)
+    if not m:
+        return None
+    toks = m.group("pre").replace("’", "'").split()
+    out: list[str] = []
+    for tok in reversed(toks):
+        w = tok.strip(",;\"'“”")
+        lw = w.lower()
+        if (not w or lw in _STOP_TOKENS or lw.endswith(("'s", "-based", "-backed", "-led", "-focused"))
+                or not (w[0].isupper() or w[0].isdigit() or "." in w) or len(out) >= 4):
+            break
+        out.append(w)
+    name = " ".join(reversed(out)).strip()
+    return name or None
+
+
+def html_unescape(t: str) -> str:
+    import html as _h
+    return _h.unescape(t)
+
+
+def _sentences_about(text: str, name: str, limit: int = 6) -> list[str]:
+    out = []
+    for sent in re.split(r"(?<=[.!?])\s+|\n+", text):
+        if name.lower() in sent.lower():
+            out.append(sent.strip()[:400])
+            if len(out) >= limit:
+                break
+    return out
+
+
+def deals_by_rules(fetcher: PageFetcher, r: SearchResult, today: date | None = None
+                   ) -> tuple[list[DealCandidate], str]:
+    """One funding-news result -> at most one deal, read from the headline (and the article if readable).
+    Round-up and list articles are skipped: their deals cannot be read reliably without an LLM."""
+    from .job_search import posted_from_snippet
+    title = html_unescape(r.title or "")
+    if ROUNDUP_RE.search(title):
+        return [], "roundup_skipped"
+    name = company_from_headline(title)
+    if not name:
+        return [], "no_headline_match"
+    page_text, status = "", "not_fetched"
+    if not is_never_fetch(r.url):
+        page = fetcher.fetch(r.url)
+        status = page.status
+        if page.ok:
+            page_text = page.text[:14000]
+    source_text = f"{title}\n{r.snippet}\n{page_text}"
+    about = [title] + _sentences_about(f"{r.snippet}\n{page_text}", name)
+    blob = " ".join(about)
+    rnd = ROUND_RE.search(blob)
+    amt = AMOUNT_RE.search(title) or AMOUNT_RE.search(blob)
+    founders_m = _FOUNDERS_RE.search(" ".join(_sentences_about(page_text, "found", 10)) or blob)
+    founders = [x for x in (founders_m.groups() if founders_m else ()) if x]
+    lead = re.search(r"led by ([A-Z][\w&.' -]{2,60}?)(?:[,.]| with| and )", blob)
+    use = next((x for x in about if re.search(r"will (use|deploy|utili[sz]e)|funds will|plans to use|capital will",
+                                               x, re.I)), "")
+    city = INDIA_CITY_RE.search(blob)
+    india_text = f"{title} {r.snippet} {page_text[:3000]}"
+    country = ("India" if (city or is_india(blob)) else "Japan" if JAPAN_RE.search(blob) else
+               "UAE" if UAE_RE.search(blob) else "India" if is_india(india_text) else "")
+    hire = _HIRE_INDIA_RE.search(page_text or r.snippet or "")
+    deal = Deal(company=name, website="", description=(about[1] if len(about) > 1 else r.snippet or "")[:300],
+                sector="", is_ai_related=bool(AI_RE.search(blob)),
+                funding_round=norm_round(rnd.group(0)) if rnd else "unknown", amount=amt.group(0).strip() if amt else "",
+                funding_date="", investors=[lead.group(1).strip()] if lead else [], hq_city=city.group(0) if city else "",
+                hq_country=country, founded_year="", founders=founders,
+                india_presence=india_text[max(0, i - 80): i + 80] if (i := india_text.lower().find("india")) >= 0 else "",
+                hires_from_india_evidence=hire.group(0)[:300] if hire else "", use_of_funds=use[:300],
+                evidence_quote=(about[1] if len(about) > 1 else title)[:400])
+    fd = parse_date(r.published) or parse_date(posted_from_snippet(r.snippet or ""))
+    c = DealCandidate(deal, r.url, r.title, source_text, r.published, r.snippet, fd)
+    c.extra["recent_search"] = True          # searched with time_range=month
+    return [c], status
+
+
+INDIA_CITY_RE = re.compile(
+    r"\b(bengaluru|bangalore|hyderabad|pune|mumbai|delhi|new delhi|gurugram|gurgaon|noida|chennai|kolkata|"
+    r"ahmedabad|jaipur|kochi|coimbatore|indore|chandigarh|bhubaneswar|thiruvananthapuram)\b", re.I)

@@ -1,6 +1,6 @@
 from datetime import datetime, timedelta, timezone
 
-from job_agent.search.contacts import ContactFinder, ContactOut, ContactsOut, Source
+from job_agent.search.contacts import ContactFinder, Source
 from job_agent.search.fetch import is_data_broker, is_never_fetch
 from job_agent.search.job_search import canonical_url, from_json_ld, is_stale, site_of
 
@@ -44,33 +44,29 @@ def test_never_fetch_lists():
 
 
 def _finder():
-    return ContactFinder(searx=None, fetcher=None, gemini=None)
+    return ContactFinder(searx=None, fetcher=None)
 
 
-def test_validate_drops_emails_not_in_source():
+def test_select_keeps_only_company_addresses_ranked_careers_first():
     sources = [Source(0, "https://acme.ai/careers", "Careers", "", "Send CV to careers@acme.ai today", True),
-               Source(1, "https://in.linkedin.com/in/priya", "Priya Rao - Talent Acquisition - Acme AI | LinkedIn", "")]
-    out = ContactsOut(company_domain="acme.ai", contacts=[
-        ContactOut(name="", designation="", email="careers@acme.ai", linkedin_url="", source_id=0,
-                   evidence_quote="Send CV to careers@acme.ai", kind="careers_inbox", works_at_company=True),
-        ContactOut(name="Priya Rao", designation="Talent Acquisition", email="priya.rao@acme.ai",   # invented!
-                   linkedin_url="https://in.linkedin.com/in/priya", source_id=1, evidence_quote="Priya Rao - Talent Acquisition",
-                   kind="recruiter", works_at_company=True),
-        ContactOut(name="Bob", designation="HR", email="bob@other.com", linkedin_url="", source_id=1,
-                   evidence_quote="x", kind="recruiter", works_at_company=False),
-        ContactOut(name="", designation="", email="j***@acme.ai", linkedin_url="", source_id=0,
-                   evidence_quote="", kind="hr_inbox", works_at_company=True),
-    ])
-    got = _finder()._validate(out, sources, "acme.ai")
-    emails = {c.email for c in got}
-    assert "careers@acme.ai" in emails
-    assert "priya.rao@acme.ai" not in emails                      # fabricated email removed
-    assert "bob@other.com" not in emails and not any("*" in (e or "") for e in emails)
-    priya = next(c for c in got if c.name == "Priya Rao")
-    assert priya.email is None and priya.linkedin == "https://in.linkedin.com/in/priya"
-    assert priya.verification == "linkedin_search_result"
-    careers = next(c for c in got if c.email == "careers@acme.ai")
+               Source(1, "https://example.org/x", "Acme AI contact", "Write to info@acme.ai or bob@other.com"),
+               Source(2, "https://blog.example/y", "Acme AI hiring", "Acme AI hiring ML engineers, share your resume "
+                                                                    "at acmehr2026@gmail.com"),
+               Source(3, "https://news.example/z", "Other", "Masked j***@acme.ai and privacy@acme.ai")]
+    got = _finder()._select("Acme AI", sources, "acme.ai", "https://jobs.example/1")
+    emails = [c.email for c in got]
+    assert emails[0] == "careers@acme.ai" and emails[-1] == "info@acme.ai"       # info@ only as last resort
+    assert "bob@other.com" not in emails and "privacy@acme.ai" not in emails
+    assert "acmehr2026@gmail.com" in emails                    # free mail next to the company + a hiring phrase
+    careers = got[0]
     assert careers.verification == "verified_on_page" and careers.domain_match is True
+    assert next(c for c in got if c.email == "info@acme.ai").kind == "general_inbox"
+
+
+def test_select_uses_posting_address_without_domain():
+    sources = [Source(0, "https://jobs.example/1", "Job posting: ML Engineer", "", "Apply: talent@acmehiring.in", True)]
+    got = _finder()._select("Acme AI", sources, None, "https://jobs.example/1")
+    assert got and got[0].email == "talent@acmehiring.in" and got[0].kind == "job_post_contact"
 
 
 def test_malformed_urls_do_not_crash():
@@ -85,10 +81,9 @@ def test_other_function_recruiter_flagged_and_not_auto_selected():
     from job_agent.pipeline import Pipeline
     sources = [Source(0, "https://in.linkedin.com/posts/arjun", "Arjun Goel on LinkedIn",
                       "CNH hiring CA Industrial Trainees - Accounting and Finance. mail at arjun.goel@cnh.com")]
-    out = ContactsOut(company_domain="cnh.com", contacts=[ContactOut(
-        name="Arjun Goel", designation="", email="arjun.goel@cnh.com", linkedin_url="", source_id=0,
-        evidence_quote="mail at arjun.goel@cnh.com", kind="recruiter", works_at_company=True, relevant_to_role=False)])
-    got = _finder()._validate(out, sources, "cnh.com")
+    got = _finder()._select("CNH", sources, "cnh.com", "")
     assert got[0].kind == "other_function"
     recs = [{"email": got[0].email, "kind": got[0].kind, "domain_match": 1, "verification": "search_snippet"}]
+    assert Pipeline.best_recipient(recs) is None
+    recs[0]["kind"] = "not_suitable"                       # rejected by the Gemini check
     assert Pipeline.best_recipient(recs) is None

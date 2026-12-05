@@ -28,12 +28,18 @@ RECRUITING_LOCAL = re.compile(r"(career|job|hiring|hire|talent|recruit|hr|people
 # Shared inboxes that are fine for contacting a small startup when no recruiting address exists.
 GENERAL_LOCAL = re.compile(
     r"^(info|hello|hi|hey|contact|contactus|contact-us|team|connect|office|admin|enquiry|enquiries|inquiry|"
-    r"inquiries|mail|reach|reachus|talk|founders?|general|business|partner|partners)$", re.I)
+    r"inquiries|mail|reach|reachus|talk|founders?|general)$", re.I)
+# Business-development / sales-type inboxes: never used for a job application, not even as a last resort.
+BUSINESS_LOCAL = re.compile(
+    r"^(business|biz|bd|bizdev|partners?|partnerships?|alliances?|sales|enterprise|customers?|clients?|orders?|"
+    r"bookings?|demo|pricing|quotes?|vendors?|investors?|ir|press|media|pr|marketing|growth)$", re.I)
 
 
 def classify_startup(email: str) -> str | None:
     """Startup contacts: recruiting inboxes first, general inboxes allowed. Returns kind or None (unusable)."""
     local = email.split("@")[0]
+    if BUSINESS_LOCAL.match(local):
+        return None
     if GENERAL_LOCAL.match(local):
         return "general_inbox"
     kind = classify(email)
@@ -111,3 +117,14 @@ def find_contacts(job: dict, session: requests.Session, user_agent: str, fetch_p
 
 def is_valid_email(email: str) -> bool:
     return bool(EMAIL_RE.fullmatch(email.strip()))
+
+
+# Addresses published for legal duties (privacy, grievances, terms) are never a hiring contact.
+LEGAL_PAGE_RE = re.compile(r"/(legal|privacy|terms|cookie|gdpr|dpo|grievance|disclaimer|refund|policy|policies)", re.I)
+LEGAL_ROLE_RE = re.compile(r"data protection officer|grievance officer|nodal officer|privacy officer|\bdpo\b|"
+                           r"compliance officer", re.I)
+
+
+def is_legal_contact(page_url: str, context: str) -> bool:
+    from urllib.parse import urlparse
+    return bool(LEGAL_PAGE_RE.search(urlparse(page_url or "").path or "") or LEGAL_ROLE_RE.search(context or ""))

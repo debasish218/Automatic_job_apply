@@ -8,9 +8,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 
-from pydantic import BaseModel, Field
-
-from ..gemini_client import GeminiClient
+from ..filters import is_india
 from ..sources.base import JobPosting, html_to_text
 from .fetch import Page, PageFetcher
 from .searx import SearchResult
@@ -139,42 +137,81 @@ def from_json_ld(ld: dict, url: str, site: str, snippet: str) -> Candidate:
                      ld.get("validThrough"))
 
 
-class ExtractedJob(BaseModel):
-    is_single_job_posting: bool = Field(description="True only if this is ONE specific job opening (not a list/search page)")
-    company: str = Field(description="Hiring company name exactly as stated; empty if unknown")
-    title: str
-    location: str
-    experience_text: str = Field(description="Experience requirement as stated, or 'Not stated'")
-    min_years: float | None = Field(description="Minimum years required, null if not stated")
-    posted: str = Field(description="Posting date/age as stated (e.g. '3 days ago'), or empty")
-    is_india: bool
-    is_closed: bool = Field(description="True if the text says the job is closed/expired/no longer accepting")
+# ---------------------------------------------------------------- rule-based extraction (no LLM)
+# Search-result titles and snippets of the big job sites follow fixed patterns: read title, company and location
+# from them. Each pattern is tried on "title" or "snippet".
+_ROW_PATTERNS: list[tuple[str, re.Pattern]] = [
+    ("snippet", re.compile(r"Apply for (?P<t>.+?) at (?P<c>.+?) in (?P<l>.+?)\.\s", re.S)),            # LinkedIn
+    ("title", re.compile(r"^(?P<c>.+?) hiring (?P<t>.+?) in (?P<l>.+?)\s*[|·-]\s*LinkedIn", re.I)),
+    ("title", re.compile(r"^(?P<t>.+?) at (?P<c>.+?) [—–-] (?P<l>.+?)\s*[|-]\s*LinkedIn", re.I)),
+    ("snippet", re.compile(r"(?:^|[·.]\s*)(?:Posted [\d:]+ [AP]M )?(?P<c>[^.·]+?) is hiring an? (?P<t>.+?) with "
+                           r"[\d.]+ ?[-–] ?[\d.]+ Years of Experience in (?P<l>[^.]+?)\.", re.I)),       # foundit
+    ("title", re.compile(r"^(?P<t>.+?) with [\d.]+ ?[-–] ?[\d.]+ Years of Experience at (?P<c>.+?)"
+                         r"(?: in (?P<l>.+?))?(?:\s*(?:\.\.\.|…|-\s*foundit).*)?$", re.I)),
+    ("title", re.compile(r"^(?P<t>.+?) Job in (?P<c>.+?)(?: at (?P<l>.+?))?(?:\s*(?:\.\.\.|…|[|-]\s*Shine).*)?$",
+                         re.I)),
+    ("title", re.compile(r"^(?P<t>.+?) - (?P<c>.+?) - (?P<l>.+?) - [\d\s]+to[\d\s]+years?", re.I)),   # Naukri
+    ("title", re.compile(r"^(?P<t>.+?) - (?P<c>.+?) - (?P<l>.+?)\s*[|-]\s*(?:Indeed|Naukri|Instahyre|Cutshort)", re.I)),
+    ("title", re.compile(r"^(?P<t>.+?) (?:at|@) (?P<c>[^|–—-]+?)(?:\s*[|–—-]\s*(?P<l>[^|]+?))?(?:\s*\|.*)?$", re.I)),
+]
+_SITE_WORDS = re.compile(r"\s*[|-]\s*(linkedin( jobs)?|indeed(\.com)?|naukri(\.com)?|foundit|shine(\.com)?|"
+                         r"hirist|iimjobs|cutshort|wellfound|instahyre)\b.*$", re.I)
+CLOSED_RE = re.compile(r"no longer accepting applications|this job (has )?(expired|is closed)|job (is )?closed|"
+                       r"position (has been )?filled|applications? (are )?closed|job no longer available", re.I)
+_MONTHS = "jan feb mar apr may jun jul aug sep oct nov dec".split()
 
 
-EXTRACT_PROMPT = """Extract job details. Use ONLY the text below; never guess a company or details not stated.
-If the hiring company is hidden (e.g. 'Top MNC', 'Confidential'), return company as stated.
-
-URL: {url}
-SEARCH RESULT TITLE: {title}
-SEARCH SNIPPET: {snippet}
-PAGE TEXT (may be empty):
-{page}
-"""
+def _clean_part(v: str | None) -> str:
+    v = html.unescape(v or "")
+    v = _SITE_WORDS.sub("", v)
+    v = re.sub(r"\s*(\.\.\.|…)\s*$", "", v)
+    return re.sub(r"\s+", " ", v).strip(" -|·,")
 
 
-def extract_with_gemini(gemini: GeminiClient, r: SearchResult, page: Page, site: str) -> Candidate | None:
-    page_text = page.text[:8000] if page.ok else ""
-    x = gemini.generate_json(EXTRACT_PROMPT.format(url=r.url, title=r.title, snippet=r.snippet, page=page_text),
-                             ExtractedJob, temperature=0, task="light")
-    if not x.is_single_job_posting or not x.title:
+def parse_search_row(title: str, snippet: str) -> tuple[str, str, str]:
+    """(job title, company, location) read from a search result; empty strings when not found."""
+    title, snippet = html.unescape(title or ""), html.unescape(snippet or "")
+    for where, rx in _ROW_PATTERNS:
+        m = rx.search(title if where == "title" else snippet)
+        if not m:
+            continue
+        t, c = _clean_part(m.group("t")), _clean_part(m.group("c"))
+        if c.lower() in ("", "...", "…") or c.lower().endswith(" at"):
+            continue
+        loc = _clean_part(m.groupdict().get("l"))
+        if t and c and len(c) <= 80 and len(t) <= 140:
+            return t, c, loc
+    return _clean_part(title), "", ""
+
+
+def posted_from_snippet(snippet: str, today: datetime | None = None) -> str | None:
+    """'Nov 4, 2026 · …' or '6 days ago · …' at the start of a snippet -> ISO date."""
+    today = today or datetime.now(timezone.utc)
+    s = (snippet or "").strip()
+    m = re.match(r"([A-Z][a-z]{2})[a-z]* (\d{1,2}), (\d{4})", s)
+    if m and m.group(1).lower() in _MONTHS:
+        return datetime(int(m.group(3)), _MONTHS.index(m.group(1).lower()) + 1, int(m.group(2)),
+                        tzinfo=timezone.utc).isoformat()
+    m = re.match(r"(\d{1,3}) (minute|hour|day|week|month)s? ago", s)
+    if m:
+        n, unit = int(m.group(1)), m.group(2)
+        days = {"minute": 0, "hour": 0, "day": n, "week": 7 * n, "month": 30 * n}[unit]
+        return (today - timedelta(days=days)).isoformat()
+    return None
+
+
+def extract_by_rules(r: SearchResult, page: Page, site: str) -> Candidate | None:
+    """Job details from the search result (and the page text if it could be read), without any LLM."""
+    t, company, loc = parse_search_row(r.title, r.snippet)
+    if not company or not t:
         return None
+    page_text = page.text[:8000] if page.ok else ""
     desc = page_text or f"{r.title}\n{r.snippet}"
-    p = JobPosting(source=f"search:{site}", external_id=canonical_url(r.url), company=x.company.strip(),
-                   title=x.title.strip(), location=x.location.strip(), url=r.url, description=desc,
-                   posted_at=x.posted or None)
-    c = Candidate(p, site, r.snippet, page.status, False, None,
-                  None if x.experience_text == "Not stated" else x.experience_text, x.min_years)
-    c.extra = {"closed": x.is_closed, "is_india": x.is_india}
+    blob = f"{r.title}\n{r.snippet}\n{page_text[:4000]}"
+    p = JobPosting(source=f"search:{site}", external_id=canonical_url(r.url), company=company, title=t,
+                   location=loc, url=r.url, description=desc, posted_at=posted_from_snippet(r.snippet))
+    c = Candidate(p, site, r.snippet, page.status, False, None)
+    c.extra = {"closed": bool(CLOSED_RE.search(blob)), "is_india": bool(is_india(f"{loc} {r.title} {r.snippet}"))}
     return c
 
 
@@ -196,8 +233,11 @@ def is_stale(posted: str | None, valid_through: str | None, max_age_days: int) -
     return None
 
 
-def build_candidate(gemini: GeminiClient, fetcher: PageFetcher, r: SearchResult, site: str) -> Candidate | None:
+def build_candidate(fetcher: PageFetcher, r: SearchResult, site: str) -> Candidate | None:
+    """Structured data (JSON-LD) when the page has it, otherwise the search result's fixed patterns. No LLM."""
     page = fetcher.fetch(r.url)
     if page.ok and page.job_postings:
-        return from_json_ld(page.job_postings[0], r.url, site, r.snippet)
-    return extract_with_gemini(gemini, r, page, site)
+        c = from_json_ld(page.job_postings[0], r.url, site, r.snippet)
+        c.extra["closed"] = bool(CLOSED_RE.search(page.text[:6000]))
+        return c
+    return extract_by_rules(r, page, site)

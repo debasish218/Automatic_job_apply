@@ -8,6 +8,7 @@ from __future__ import annotations
 import logging
 import re
 import threading
+import time
 from datetime import datetime, timedelta
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -16,24 +17,19 @@ from . import db as dbm
 from .gemini_client import GeminiBusy
 from .pipeline import Pipeline, QuotaExhausted, SendResult, resolve_attachment
 from .recruiter import USER_PROVIDED, is_valid_email
-from .search.funding import (FUNDING_QUERIES, DealCandidate, check_deal, domain_from_website, extract_deals,
+from .search.funding import (FUNDING_QUERIES, DealCandidate, check_deal, deals_by_rules, domain_from_website,
                              norm_round, verified_evidence)
-from .search.fetch import host_of
+from .search.contacts import NOT_COMPANY_SITE, pick_company_site  # noqa: F401 (re-exported)
 from .search.searx import SearxError
 from .search.site_emails import crawl_site_emails
-from .startup_fit import StartupFit, score_startup, write_outreach
+from .keywords import family_of, skills_in
+from .startup_fit import StartupFit, StartupVerdict, keyword_fit, verify_startup
+from .templates import skills_line, startup_email
 
 log = logging.getLogger(__name__)
 
 FUNDING_WORDS = re.compile(r"rais|fund|seed|series a|pre-seed|secur|bags|invest|round|backed|nets|lands", re.I)
 
-
-# Hosts that are never a startup's own website (news, social, databases, job boards).
-NOT_COMPANY_SITE = re.compile(
-    r"linkedin|facebook|twitter|x\.com|instagram|youtube|crunchbase|tracxn|wikipedia|inc42|yourstory|entrackr|"
-    r"economictimes|indiatimes|techcrunch|medium\.com|glassdoor|ambitionbox|naukri|zaubacorp|tofler|pitchbook|"
-    r"cbinsights|google\.|vccircle|moneycontrol|business-standard|livemint|thehindu|prnewswire|github\.com|"
-    r"wellfound|angel\.co|ycombinator|f6s|apollo|rocketreach|zoominfo|owler|startupindia|dealroom", re.I)
 
 RECRUITER_KINDS = ("user_provided", "recruiter", "careers_inbox", "hr_inbox", "job_post_contact")
 SPECIFIC_KINDS = RECRUITER_KINDS + ("founder",)
@@ -52,28 +48,12 @@ def has_specific_email(recs: list[dict]) -> bool:
 
 
 def best_startup_recipient(recs: list[dict]) -> dict | None:
-    usable = [r for r in recs if r["email"] and r.get("kind") != "other_function"]
+    usable = [r for r in recs if r["email"] and r.get("kind") not in ("other_function", "not_suitable")]
     if not usable:
         return None
     usable.sort(key=lambda r: (STARTUP_RECIPIENT_ORDER.get(r.get("kind") or "", 5), r.get("domain_match") == 0,
                                r["verification"] != "verified_on_page"))
     return usable[0]
-
-
-def pick_company_site(name: str, results) -> str | None:
-    """Choose the startup's own domain from search results: host must contain the company name."""
-    key = re.sub(r"[^a-z0-9]", "", name.lower())
-    first = re.sub(r"[^a-z0-9]", "", name.lower().split()[0]) if name.split() else ""
-    for r in results:
-        h = host_of(r.url)
-        if not h or NOT_COMPANY_SITE.search(h):
-            continue
-        label = re.sub(r"[^a-z0-9]", "", h.split(".")[0])
-        if key and (key in label or (len(label) >= 4 and label in key)):
-            return h
-        if len(first) >= 4 and first == label:
-            return h
-    return None
 
 
 def mentions_known(title: str, known: list[str]) -> bool:
@@ -121,15 +101,12 @@ class StartupPipeline:
             known = self.db.startup_names()
             news = [r for r in results if FUNDING_WORDS.search(f"{r.title} {r.snippet}")
                     and not self.db.article_read(r.url) and not mentions_known(r.title, known)]
-            for r in news[:6]:
+            for r in news[:8]:
                 if stop.is_set() or rep.articles >= self.s.funding_max_articles:
                     break
                 self.p.status_text = f"Reading funding news: {r.title[:70]}"
                 try:
-                    with self.p._lock:
-                        cands, _ = self.p._gemini(extract_deals, self.p.gemini, self.p.fetcher, r)
-                except (QuotaExhausted, GeminiBusy):
-                    raise
+                    cands, _ = deals_by_rules(self.p.fetcher, r)           # headline + article, no LLM
                 except Exception as e:
                     log.exception("Funding extraction failed for %s", r.url)
                     rep.errors.append(f"{r.url}: {e}")
@@ -161,6 +138,14 @@ class StartupPipeline:
             if self.score(st["id"])["status"] == dbm.PENDING:
                 self.discover_contacts(st["id"])
                 self.auto_draft(st["id"])
+        for r in self.db.list_startups([dbm.PENDING]):
+            if stop.is_set() or self.p.llm_paused():
+                return
+            if r["emails_found"] and r.get("email_status") in (None, "replaced") and not self.verified(r["id"]):
+                self.auto_draft(r["id"])
+
+    def verified(self, startup_id: int) -> bool:
+        return bool((self.db.get_startup(startup_id).get("fit") or {}).get("verified"))
 
     def _handle_deal(self, c: DealCandidate, rep: ScanReport) -> None:
         d = c.deal
@@ -197,27 +182,53 @@ class StartupPipeline:
 
     # ============================================================== scoring
     def score(self, startup_id: int) -> dict:
+        """Keyword fit (no LLM): short-lists the startup (PENDING) or filters it."""
+        st = self.db.get_startup(startup_id)
+        fit = keyword_fit(st, self.p.resume_skills, self.p.variant_texts)
+        data = fit.model_dump() | {"model": "keywords", "verified": False}
+        if fit.score < self.s.min_keyword_score:
+            status, reason = dbm.FILTERED, f"keyword fit {fit.score}/100"
+        else:
+            status, reason = dbm.PENDING, f"keyword fit {fit.score}/100 — Gemini checks it once an email is found"
+            self.p.event(f"Startup short-listed {fit.score}/100: {st['name']} ({st.get('funding_round')}, "
+                         f"{st.get('amount') or 'amount n/a'})", "good")
+        if st["status"] in (dbm.SKIPPED, dbm.EMAILED):
+            status, reason = st["status"], st["status_reason"]     # re-scoring keeps the user's decision
+        self.db.update_startup(startup_id, score=fit.score, fit=data, status=status, status_reason=reason)
+        return self.db.get_startup(startup_id)
+
+    def verify(self, startup_id: int, contacts: list[dict] | None = None) -> bool:
+        """The one Gemini call per startup: facts, fit and the found addresses. Returns True to draft."""
         with self.p._lock:
             st = self.db.get_startup(startup_id)
-            self.p.status_text = f"Scoring startup fit: {st['name']}"
-            try:
-                fit: StartupFit = self.p._gemini(score_startup, self.p.gemini, self.p.resume, st,
-                                                 self.s.candidate_experience, self.s.target_roles)
-            except (QuotaExhausted, GeminiBusy):
-                self.db.update_startup(startup_id, status=dbm.NEW, status_reason="waiting for Gemini")
-                raise
-            data = fit.model_dump() | {"model": self.p.gemini.last_model_used}
-            if fit.recommendation == "skip" or fit.score < self.s.min_match_score:
-                status, reason = dbm.FILTERED, f"fit {fit.score}/100 — not suitable enough"
-                self.p.event(f"Startup low fit {fit.score}/100: {st['name']}", "muted")
-            else:
-                status, reason = dbm.PENDING, f"fit {fit.score}/100"
-                self.p.event(f"Startup match {fit.score}/100: {st['name']} ({st.get('funding_round')}, "
-                             f"{st.get('amount') or 'amount n/a'})", "good")
+            if contacts is None:
+                contacts = [c for c in self.db.get_startup_contacts(startup_id) if c["email"]]
+            self.p.status_text = f"Gemini check: startup {st['name']}"
+            v: StartupVerdict = self.p._gemini(verify_startup, self.p.gemini, self.p.resume, st,
+                                               self.s.candidate_experience, self.s.target_roles, contacts[:5])
+            for c in v.emails:
+                if not c.ok:
+                    self.db.conn.execute("UPDATE startup_contacts SET kind='not_suitable', evidence=? WHERE "
+                                         "startup_id=? AND email=?",
+                                         (f"Gemini: {c.reason}"[:300], startup_id, c.email.strip().lower()))
+            self.db.conn.commit()
+            data = v.model_dump() | {"model": self.p.gemini.last_model_used, "verified": True}
+            why = None
+            if not v.facts_ok:
+                why = "Gemini check: the news does not show this company raising a recent round"
+            elif norm_round(v.funding_round) not in ("pre-seed", "seed", "pre-series a", "series a"):
+                why = f"Gemini check: round is '{v.funding_round}' (only pre-seed, seed, Series A)"
+            elif not v.india_ok:
+                why = "Gemini check: not based in / hiring in India"
+            elif not v.relevant or v.recommendation == "skip" or v.score < self.s.min_match_score:
+                why = f"Gemini check: fit {v.score}/100 — {v.reasoning[:160]}"
+            status, reason = (dbm.FILTERED, why) if why else (dbm.PENDING, f"verified fit {v.score}/100")
             if st["status"] in (dbm.SKIPPED, dbm.EMAILED):
-                status, reason = st["status"], st["status_reason"]     # re-scoring keeps the user's decision
-            self.db.update_startup(startup_id, score=fit.score, fit=data, status=status, status_reason=reason)
-            return self.db.get_startup(startup_id)
+                status, reason = st["status"], st["status_reason"]
+            self.db.update_startup(startup_id, score=v.score, fit=data, status=status, status_reason=reason)
+            self.p.event((f"Startup rejected by Gemini check: {st['name']} — {why}" if why else
+                          f"Startup verified {v.score}/100: {st['name']}"), "muted" if why else "good")
+            return not why
 
     # ============================================================== contacts
     def discover_contacts(self, startup_id: int, deep: bool | None = None) -> list[dict]:
@@ -320,8 +331,8 @@ class StartupPipeline:
             st = self.db.get_startup(startup_id)
             self.p.status_text = f"{'Deep email' if deep else 'Contact'} search: {st['name']}"
             try:
-                found, domain, _ = self.p._gemini(
-                    self.p.contacts.find, st["name"], "AI/ML Engineer (startup outreach)",
+                found, domain, _ = self.p.contacts.find(
+                    st["name"], "AI/ML Engineer (startup outreach)",
                     ", ".join(x for x in (st.get("hq_city"), st.get("hq_country")) if x), st.get("source_url") or "",
                     "", st.get("domain"), deep, True)
             except (QuotaExhausted, GeminiBusy):
@@ -367,40 +378,72 @@ class StartupPipeline:
         if e and e["status"] in ("sent", dbm.GMAIL_DRAFT):
             return e
         st = self.db.get_startup(startup_id)
-        recs = [r for r in self.db.get_startup_contacts(startup_id)
-                if not (r.get("email") and self.duplicate_reason(st, r["email"]))]   # don't draft what can't be sent
-        rec = best_startup_recipient(recs)
+        if st["status"] != dbm.PENDING:
+            return None
+
+        def usable() -> tuple[list[dict], dict | None]:
+            recs = [r for r in self.db.get_startup_contacts(startup_id)
+                    if not (r.get("email") and self.duplicate_reason(st, r["email"]))]   # don't draft what can't be sent
+            return recs, best_startup_recipient(recs)
+
+        recs, rec = usable()
+        if not rec:
+            return None
+        if e and e["status"] == "draft" and not self.verified(startup_id):
+            return e                                  # written before the Gemini check existed: keep it
+        if not self.verified(startup_id):
+            if self.p.llm_paused():
+                return None
+            cands = [r for r in recs if r.get("email") and r.get("kind") not in ("other_function", "not_suitable")]
+            try:
+                if not self.verify(startup_id, cands):
+                    return None
+            except QuotaExhausted as ex:
+                self.p.llm_paused_until = float("inf")
+                self.p.event(f"Gemini quota used up: short-listed startups wait for the next run ({ex})", "warn")
+                return None
+            except GeminiBusy as ex:
+                self.p.llm_paused_until = time.monotonic() + 600
+                self.p.event(f"Gemini busy: checks paused for 10 minutes ({ex})", "warn")
+                return None
+            recs, rec = usable()
+            if not rec:
+                self.p.event(f"Not drafted ({st['name']}): Gemini found no suitable email address", "muted")
+                return None
         if e and e["status"] == "draft":
             current = next((r for r in recs if r["email"] == e["recipient"]), None)
-            upgrade = (current and rec and rec["email"] != current["email"] and current.get("kind") != "user_provided"
+            upgrade = (current and rec["email"] != current["email"] and current.get("kind") != "user_provided"
                        and STARTUP_RECIPIENT_ORDER.get(rec.get("kind"), 5)
                        < STARTUP_RECIPIENT_ORDER.get(current.get("kind"), 5))
             if not upgrade:
                 return e
-            self.p.event(f"Better contact found for {self.db.get_startup(startup_id)['name']}: re-drafting to "
+            self.p.event(f"Better contact found for {st['name']}: re-drafting to "
                          f"{rec['email']} ({rec.get('kind', '').replace('_', ' ')}) instead of {e['recipient']}")
-        return self.draft_email(startup_id, rec) if rec else None
+        return self.draft_email(startup_id, rec)
 
     def draft_email(self, startup_id: int, contact: dict, attachment_key: str | None = None) -> dict:
+        """Fill in the user's funded-startup template (no LLM)."""
         with self.p._lock:
             st = self.db.get_startup(startup_id)
             if not st.get("fit"):
                 raise ValueError("This startup has not been scored yet.")
             fit = StartupFit(**{k: v for k, v in st["fit"].items() if k in StartupFit.model_fields})
-            if attachment_key and attachment_key in self.p.resume.variants:
-                fit.best_resume = attachment_key
-            fit.best_resume = self.p.resume.pick(fit.best_resume, " ".join(fit.likely_roles or []))
-            self.p.status_text = f"Writing email to {st['name']}"
-            d = self.p._gemini(write_outreach, self.p.gemini, self.p.resume, st, fit, self.s.candidate_experience,
-                               contact.get("name"))
+            key = attachment_key if attachment_key in self.p.resume.variants else fit.best_resume
+            key = self.p.resume.pick(key, " ".join(fit.likely_roles or []))
+            text = " ".join(str(st.get(k) or "") for k in ("description", "sector", "evidence"))
+            matching = [k for k in skills_in(", ".join(fit.matching_skills or []) + "\n" + text)
+                        if k in self.p.resume_skills]
+            skills = skills_line(matching, self.p.resume_skills, family_of(text))
+            d = startup_email(self.p.resume.profile, st["name"], st.get("funding_round"),
+                              self.s.candidate_experience, skills, contact.get("name"))
             prev = self.db.latest_startup_email(startup_id)
             if prev and prev["status"] == dbm.GMAIL_DRAFT:
                 raise ValueError("This email is already in your Gmail Drafts — edit, send or delete it in Gmail.")
             if prev and prev["status"] == "draft":
                 self.db.update_startup_email(prev["id"], status="replaced")
             eid = self.db.save_startup_email(startup_id, contact["email"], contact.get("name"), d.subject, d.body,
-                                             str(self.p.resume.variants[fit.best_resume].path),
-                                             self.p.gemini.last_model_used, d.attachment_filename)
+                                             str(self.p.resume.variants[key].path), "template",
+                                             d.attachment_filename)
             self.p.event(f"Email drafted for startup {st['name']} → {contact['email']}")
             return self.db.get_startup_email(eid)
 

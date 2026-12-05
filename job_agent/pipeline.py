@@ -3,19 +3,21 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
 from . import db as dbm
 from .config import Settings
-from .email_writer import write_email
-from .filters import extract_min_years, is_india, title_check
+from .filters import entry_level_reason, extract_min_years, is_india, title_check, title_min_years
 from .gemini_client import GeminiBusy, GeminiClient, GeminiError
 from .gmail_client import GmailClient
-from .matcher import MatchResult, analyse_job
+from .keywords import best_variant, family_of, is_large_company, keyword_match, skills_in
+from .matcher import JobVerdict, verify_job
 from .recruiter import USER_PROVIDED, emails_in_text, is_valid_email
 from .resume import ResumeBundle
+from .templates import job_email, skills_line
 from .search.contacts import ContactFinder, company_domain_from_url
 from .search.fetch import PageFetcher
 from .search.job_search import build_candidate, build_queries, canonical_url, is_stale, site_of
@@ -67,7 +69,10 @@ class Pipeline:
         self.fetcher = fetcher
         self.gmail = gmail
         self.gmail_ready = False
-        self.contacts = ContactFinder(searx, fetcher, gemini)
+        self.contacts = ContactFinder(searx, fetcher)
+        self.variant_texts = {k: v.text for k, v in resume.variants.items()} if resume else {}
+        self.resume_skills = set(skills_in("\n".join(self.variant_texts.values())))
+        self.llm_paused_until = 0.0             # Gemini out of quota / overloaded: keep working without it
         self.queries = build_queries(settings.target_roles)
         self._emit = on_event or (lambda msg, level, job_id: None)
         self.status_text = "idle"
@@ -90,15 +95,18 @@ class Pipeline:
 
     # ============================================================== discovery
     def resume_unfinished(self, stop: threading.Event) -> None:
-        """Finish jobs interrupted by a Gemini outage: analyse, then contacts + draft."""
+        """Jobs left half-done: old 'waiting for Gemini' jobs get the keyword check; short-listed jobs that have an
+        email but were not yet double-checked by Gemini (it was busy or out of quota) get their check + draft."""
         for job in self.db.jobs_with_status(dbm.NEW):
             if stop.is_set():
                 return
-            a = self.analyse(job["id"])
-            if self.db.get_job(job["id"])["status"] == dbm.PENDING:
-                self.event(f"Match {a['score']}/100: {job['title']} @ {job['company']}", "good", job["id"])
+            if self.keyword_analyse(job["id"]):
                 self.discover_contacts(job["id"])
-                self.auto_draft(job["id"])
+        for j in self.db.list_jobs([dbm.PENDING]):
+            if stop.is_set() or self.llm_paused():
+                return
+            if j["emails_found"] and not j.get("verified") and j["email_status"] in (None, "replaced"):
+                self.auto_draft(j["id"])
 
     def run_pass(self, stop: threading.Event) -> PassReport:
         rep = PassReport()
@@ -143,12 +151,14 @@ class Pipeline:
         return rep
 
     def _quick_reject(self, r: SearchResult) -> str | None:
-        """Cheap checks on the search title/snippet before spending a page fetch or Gemini call."""
+        """Cheap checks on the search title/snippet before spending a page fetch."""
         title = r.title.split(" | ")[0]
         keep, reason = title_check(title)
         if not keep and reason.startswith("senior"):
             return reason
         yrs, _ = extract_min_years(f"{r.title}. {r.snippet}")
+        if yrs is None:
+            yrs = title_min_years(title)
         if yrs is not None and yrs > self.s.max_required_years:
             return f"requires {yrs:g}+ years (search snippet)"
         return None
@@ -162,9 +172,9 @@ class Pipeline:
             rep.filtered += 1
             return "rejected"
         self.status_text = f"Reading posting: {r.title[:70]}"
-        cand = self._gemini(build_candidate, self.gemini, self.fetcher, r, site)
+        cand = build_candidate(self.fetcher, r, site)          # structured data or fixed patterns, no LLM
         if cand is None:
-            return "not_a_posting"
+            return "incomplete"
         p = cand.posting
         if not p.company or not p.title:
             return "incomplete"
@@ -180,6 +190,8 @@ class Pipeline:
             reason = "posting says it is closed"
         elif not (is_india(p.location) or cand.extra.get("is_india")):
             reason = f"not in India ({p.location or 'location unknown'})"
+        elif self.s.reject_large_companies and is_large_company(p.company):
+            reason = "large company / MNC (apply on their careers site; no cold email)"
         else:
             keep, why = title_check(p.title)
             if not keep:
@@ -188,54 +200,97 @@ class Pipeline:
             reason = is_stale(p.posted_at, cand.valid_through, self.s.max_posting_age_days)
         min_years = cand.min_years
         exp_text = cand.experience_text
+        if min_years is None and title_min_years(p.title) is not None:
+            min_years, exp_text = title_min_years(p.title), f"in the title: {p.title}"
         if min_years is None:
-            min_years, snippet = extract_min_years(p.description)
+            min_years, snippet = extract_min_years(f"{r.title}. {r.snippet}\n{p.description}")
             exp_text = exp_text or snippet
         self.db.set_job_experience(job_id, exp_text, min_years)
         if not reason and min_years is not None and min_years > self.s.max_required_years:
             reason = f"requires {min_years:g}+ years"
+        if not reason:
+            reason = entry_level_reason(f"{r.title}. {r.snippet}\n{p.description}")
         if reason:
             self.db.set_job_status(job_id, dbm.FILTERED, reason)
             rep.filtered += 1
             self.event(f"Filtered: {p.title} @ {p.company} — {reason}", "muted", job_id)
             return "new"
-        a = self.analyse(job_id)
-        if self.db.get_job(job_id)["status"] != dbm.PENDING:
+        if not self.keyword_analyse(job_id):
             rep.filtered += 1
-            self.event(f"Low match {a['score']}/100: {p.title} @ {p.company}", "muted", job_id)
             return "new"
-        self.event(f"Match {a['score']}/100: {p.title} @ {p.company} ({p.location})", "good", job_id)
         self.discover_contacts(job_id)
         self.auto_draft(job_id)
         rep.ready += 1
         return "new"
 
     # ============================================================== analysis
-    def analyse(self, job_id: int) -> dict:
+    def keyword_analyse(self, job_id: int) -> bool:
+        """Keyword relevance (no LLM). Short-lists the job (PENDING) or filters it. Returns True if kept."""
+        job = self.db.get_job(job_id)
+        text = f"{job.get('snippet') or ''}\n{job.get('description') or ''}"
+        km = keyword_match(job["title"], text, self.resume_skills)
+        resume_key = best_variant(self.variant_texts, job["title"], text)
+        self.db.save_analysis(job_id, {
+            "score": km.score, "matching_skills": km.matching, "missing_skills": km.missing,
+            "required_experience": job.get("experience_req") or "Not stated",
+            "experience_comparison": "", "experience_gap": bool((job.get("min_years") or 0) > 1.75),
+            "relevance": "high" if km.score >= 70 else "medium" if km.score >= self.s.min_keyword_score else "low",
+            "recommendation": "consider" if km.score >= self.s.min_keyword_score else "skip",
+            "reasoning": f"Keyword check: {km.summary}" if km.summary else "Keyword check",
+            "best_resume": resume_key, "company_highlights": [], "model": "keywords", "verified": False})
+        if km.score < self.s.min_keyword_score:
+            self.db.set_job_status(job_id, dbm.FILTERED, f"keyword match {km.score}/100 ({km.summary})")
+            self.event(f"Low keyword match {km.score}/100: {job['title']} @ {job['company']}", "muted", job_id)
+            return False
+        self.db.set_job_status(job_id, dbm.PENDING, f"keyword match {km.score}/100 — Gemini checks it once an "
+                                                    f"email is found")
+        self.event(f"Short-listed {km.score}/100: {job['title']} @ {job['company']} ({job.get('location')})",
+                   "good", job_id)
+        return True
+
+    def llm_paused(self) -> bool:
+        return time.monotonic() < self.llm_paused_until
+
+    def verify(self, job_id: int, contacts: list[dict] | None = None) -> bool:
+        """The one Gemini call per job: is it really relevant, a small/mid company in India, and which of the found
+        addresses are right for an application? Saves the analysis; returns True if the job should be drafted."""
         with self._lock:
             job = self.db.get_job(job_id)
-            self.status_text = f"Matching with resume: {job['title']} @ {job['company']}"
-            try:
-                m: MatchResult = self._gemini(analyse_job, self.gemini, self.resume, job, self.s.candidate_experience,
-                                              self.s.candidate_experience_months, self.s.target_roles)
-            except (QuotaExhausted, GeminiBusy):
-                self.db.set_job_status(job_id, dbm.NEW, "waiting for Gemini")
-                raise
-            except Exception as e:
-                self.db.set_job_status(job_id, dbm.ERROR, f"analysis failed: {e}")
-                raise
-            a = m.model_dump() | {"model": self.gemini.last_model_used}
+            if contacts is None:
+                contacts = [r for r in self.db.get_recruiters(job_id) if r["email"]]
+            self.status_text = f"Gemini check: {job['title']} @ {job['company']}"
+            v: JobVerdict = self._gemini(verify_job, self.gemini, self.resume, job, self.s.candidate_experience,
+                                         self.s.candidate_experience_months, self.s.target_roles, contacts[:5])
+            a = v.model_dump() | {"model": self.gemini.last_model_used, "verified": True}
             self.db.save_analysis(job_id, a)
-            if m.required_experience and m.required_experience != "Not stated":
-                self.db.set_job_experience(job_id, m.required_experience,
-                                           m.required_min_years if m.required_min_years is not None
+            if v.required_experience and v.required_experience != "Not stated":
+                self.db.set_job_experience(job_id, v.required_experience,
+                                           v.required_min_years if v.required_min_years is not None
                                            else job.get("min_years"))
-            if m.recommendation == "skip" or m.score < self.s.min_match_score:
-                self.db.set_job_status(job_id, dbm.FILTERED,
-                                       f"match {m.score}/100, Gemini recommends '{m.recommendation}'")
-            else:
-                self.db.set_job_status(job_id, dbm.PENDING, f"match {m.score}/100")
-            return self.db.get_analysis(job_id)
+            for c in v.emails:
+                if not c.ok:
+                    self.db.conn.execute("UPDATE recruiters SET kind='not_suitable', evidence=? WHERE job_id=? AND "
+                                         "email=?", (f"Gemini: {c.reason}"[:300], job_id, c.email.strip().lower()))
+            self.db.conn.commit()
+            why = None
+            if v.large_company and self.s.reject_large_companies:
+                why = "large company / MNC (Gemini check)"
+            elif not v.location_ok:
+                why = "not in India (Gemini check)"
+            elif not v.relevant or v.recommendation == "skip" or v.score < self.s.min_match_score:
+                why = f"Gemini check: {v.score}/100, not relevant — {v.reasoning[:160]}"
+            if why:
+                self.db.set_job_status(job_id, dbm.FILTERED, why)
+                self.event(f"Rejected by Gemini check: {job['title']} @ {job['company']} — {why}", "muted", job_id)
+                return False
+            self.db.set_job_status(job_id, dbm.PENDING, f"verified {v.score}/100")
+            self.event(f"Verified {v.score}/100: {job['title']} @ {job['company']}", "good", job_id)
+            return True
+
+    def analyse(self, job_id: int) -> dict:
+        """Dashboard 'Re-analyse': the Gemini check, with whatever contacts are known."""
+        self.verify(job_id)
+        return self.db.get_analysis(job_id)
 
     # ============================================================== contacts
     def _reuse_company_contacts(self, job: dict) -> int:
@@ -272,7 +327,7 @@ class Pipeline:
             self.status_text = (f"Deep email search: {job['company']}" if deep
                                 else f"Searching recruiter contacts: {job['company']}")
             try:
-                found, domain, _ = self._gemini(self.contacts.find, job["company"], job["title"],
+                found, domain, _ = self.contacts.find(job["company"], job["title"],
                                                 job.get("location") or "", job.get("url") or "",
                                                 job.get("description") or "", job.get("company_domain"), deep)
             except (QuotaExhausted, GeminiBusy):
@@ -299,10 +354,10 @@ class Pipeline:
                        f"{n_email} with email", "good" if n_email else "info", job_id)
             return recs
 
-    # kinds from a company website that are fine for a job application (general info@ inboxes are not:
-    # for an established company they rarely reach recruiting)
+    # kinds from a company website usable for a job application. General inboxes (info@, hello@) only as a last
+    # resort: the recipient order puts careers / HR / jobs inboxes first.
     SITE_KINDS = {"careers_inbox": "careers_inbox", "recruiter": "recruiter", "founder": "founder",
-                  "team_member": "team_member"}
+                  "team_member": "team_member", "general_inbox": "general_inbox"}
 
     def _website_contacts(self, job_id: int, job: dict, domain: str) -> list[dict] | None:
         """Read careers / contact pages on the company's own site (no Gemini). Returns the updated contacts."""
@@ -366,53 +421,88 @@ class Pipeline:
 
     @staticmethod
     def best_recipient(recs: list[dict]) -> dict | None:
-        usable = [r for r in recs if r["email"] and r.get("kind") != "other_function"]
+        usable = [r for r in recs if r["email"] and r.get("kind") not in ("other_function", "not_suitable")]
         if not usable:
             return None
-        order = {"user_provided": 0, "job_post_contact": 1, "recruiter": 2, "founder": 2, "hr_inbox": 3,
-                 "careers_inbox": 4, "team_member": 5, "general_inbox": 7}     # general inboxes only as last resort
+        # hr@ / careers@ / jobs@ and addresses printed in the posting first; info@-style inboxes only as last resort
+        order = {"user_provided": 0, "job_post_contact": 1, "careers_inbox": 1, "hr_inbox": 1, "recruiter": 2,
+                 "founder": 3, "team_member": 4, "general_inbox": 7}
         usable.sort(key=lambda r: (order.get(r.get("kind") or "", 6), r.get("domain_match") == 0,
                                    r["verification"] != "verified_on_page"))
         return usable[0]
 
     # ============================================================== email
     def auto_draft(self, job_id: int) -> dict | None:
+        """Short-listed job with an email: one Gemini check (job + addresses), then the template draft."""
         if not self.s.auto_draft:
             return None
         e = self.db.latest_email_for_job(job_id)
         if e and e["status"] in ("draft", "sent", dbm.GMAIL_DRAFT):
             return e
-        recs = self.db.get_recruiters(job_id)
         job = self.db.get_job(job_id)
-        ok = [r for r in recs if r["email"] and not self.duplicate_reason(job, r["email"])]
-        rec = self.best_recipient(ok)
+        if job["status"] != dbm.PENDING:
+            return None
+
+        def usable() -> tuple[list[dict], dict | None]:
+            recs = self.db.get_recruiters(job_id)
+            ok = [r for r in recs if r["email"] and not self.duplicate_reason(job, r["email"])]
+            return recs, self.best_recipient(ok)
+
+        recs, rec = usable()
         if not rec:
-            if any(r["email"] for r in recs):        # emails exist but all were contacted recently: save the Gemini call
+            good = [r for r in recs if r["email"] and r.get("kind") not in ("other_function", "not_suitable")]
+            if good:                                 # usable addresses exist but all were contacted recently
                 self.event(f"Not drafted ({job['company']}): every contact was emailed in the last "
                            f"{self.s.duplicate_window_days} days", "muted", job_id)
             return None
+        a = self.db.get_analysis(job_id)
+        if not (a and a.get("verified")):
+            if self.s.reject_large_companies and is_large_company(job["company"]):   # e.g. short-listed earlier
+                self.db.set_job_status(job_id, dbm.FILTERED, "large company / MNC (apply on their careers site; "
+                                                             "no cold email)")
+                return None
+            if self.llm_paused():
+                return None
+            cands = [r for r in recs if r["email"] and r.get("kind") not in ("other_function", "not_suitable")]
+            try:
+                if not self.verify(job_id, cands):
+                    return None
+            except QuotaExhausted as ex:
+                self.llm_paused_until = float("inf")
+                self.event(f"Gemini quota used up: short-listed jobs wait for the next run ({ex})", "warn")
+                return None
+            except GeminiBusy as ex:
+                self.llm_paused_until = time.monotonic() + 600
+                self.event(f"Gemini busy: checks paused for 10 minutes ({ex})", "warn")
+                return None
+            recs, rec = usable()
+            if not rec:
+                self.event(f"Not drafted ({job['company']}): Gemini found no suitable email address", "muted", job_id)
+                return None
         return self.draft_email(job_id, rec)
 
     def draft_email(self, job_id: int, recruiter: dict, attachment_key: str | None = None) -> dict:
+        """Fill in the user's job-application template (no LLM)."""
         with self._lock:
             job = self.db.get_job(job_id)
-            a = self.db.get_analysis(job_id)
-            m = MatchResult(**{k: a[k] for k in MatchResult.model_fields if k in a},
-                            required_min_years=job.get("min_years"))
-            if attachment_key and attachment_key in self.resume.variants:
-                m.best_resume = attachment_key
-            m.best_resume = self.resume.pick(m.best_resume, job["title"])     # the chosen version may be gone
-            self.status_text = f"Writing email: {job['title']} @ {job['company']}"
-            d = self._gemini(write_email, self.gemini, self.resume, job, m, self.s.candidate_experience,
-                             recruiter.get("name"))
+            a = self.db.get_analysis(job_id) or {}
+            key = attachment_key if attachment_key in self.resume.variants else a.get("best_resume")
+            key = self.resume.pick(key, job["title"])               # the chosen version may be gone
+            text = f"{job.get('snippet') or ''}\n{job.get('description') or ''}"
+            matching = list(a.get("matching_skills") or [])
+            matching = [k for k in skills_in(", ".join(matching) + "\n" + job["title"] + "\n" + text)
+                        if k in self.resume_skills]
+            skills = skills_line(matching, self.resume_skills, family_of(job["title"]))
+            d = job_email(self.resume.profile, job["title"], job["company"], self.s.candidate_experience, skills,
+                          recruiter.get("name"))
             prev = self.db.latest_email_for_job(job_id)
             if prev and prev["status"] == dbm.GMAIL_DRAFT:
                 raise ValueError("This email is already in your Gmail Drafts — edit, send or delete it in Gmail.")
             if prev and prev["status"] == "draft":
                 self.db.update_email(prev["id"], status="replaced")
-            attachment = str(self.resume.variants[m.best_resume].path)
+            attachment = str(self.resume.variants[key].path)
             eid = self.db.save_email(job_id, recruiter["email"], recruiter.get("name"), d.subject, d.body, attachment,
-                                     self.gemini.last_model_used, d.attachment_filename)
+                                     "template", d.attachment_filename)
             self.event(f"Email drafted for {job['title']} @ {job['company']} → {recruiter['email']}", "info", job_id)
             return self.db.get_email(eid)
 

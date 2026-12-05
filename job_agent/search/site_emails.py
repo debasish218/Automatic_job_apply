@@ -16,7 +16,7 @@ import re
 from dataclasses import dataclass
 from urllib.parse import urlparse
 
-from ..recruiter import EMAIL_RE, classify_startup
+from ..recruiter import EMAIL_RE, classify_startup, is_legal_contact
 from .fetch import PageFetcher, host_of
 
 log = logging.getLogger(__name__)
@@ -93,6 +93,8 @@ def site_mentions(text: str, company: str) -> bool:
 def classify_site_email(email: str, domain: str, page_url: str, context: str,
                         people: list[tuple[str, str]] = ()) -> tuple[str, str | None, str | None] | None:
     """Returns (kind, person_name, role) or None if the address is unusable."""
+    if is_legal_contact(page_url, context):
+        return None                  # privacy / grievance officer on a legal page: not a hiring contact
     if not _domain_ok(email, domain):
         on_careers = CAREERS_PAGE_RE.search(urlparse(page_url).path or "")
         if not (email.split("@")[1] in FREE_MAIL and on_careers and HIRING_CONTEXT_RE.search(context)):

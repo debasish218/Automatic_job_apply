@@ -1,12 +1,15 @@
 """Gemini scoring of a funded startup against the resume, and the cold outreach email."""
 from __future__ import annotations
 
+import re
 from typing import Literal
 
 from pydantic import BaseModel, Field
 
 from .email_writer import EmailDraft, EmailParts, _clean, _slug, assemble, safe_filename
 from .gemini_client import GeminiClient
+from .keywords import GENERIC, best_variant, family_of, skills_in
+from .matcher import EmailCheck
 from .resume import ResumeBundle, profile_for_prompt
 from .search.funding import NON_INDIAN_PENALTY
 
@@ -154,3 +157,79 @@ def write_outreach(gemini: GeminiClient, resume: ResumeBundle, s: dict, fit: Sta
         parts.greeting = f"Dear {s['name']} Team,"
     return EmailDraft(subject=_clean(parts.subject), body=assemble(parts, p),
                       attachment_filename=safe_filename(parts.attachment_filename, p.name, "AI_ML_Engineer"))
+
+
+# ---------------------------------------------------------------- keyword fit (no LLM) and the final Gemini check
+HIRING_SIGNAL_RE = re.compile(r"hir(e|ing)|team|talent|engineer|r&d|expand|scale|grow", re.I)
+
+
+def keyword_fit(s: dict, resume_skills: set[str], variant_texts: dict[str, str]) -> StartupFit:
+    """Quick fit from the funding facts: AI-related (already required), resume skills the product touches,
+    India, hiring plans. Gemini double-checks it once an email address is found."""
+    text = " ".join(str(s.get(k) or "") for k in ("description", "sector", "evidence", "source_title",
+                                                  "use_of_funds"))
+    sk = skills_in(text)
+    matching = [k for k in sk if k in resume_skills]
+    score = 40 + min(30, 10 * len([k for k in matching if k not in GENERIC]))
+    reasons = ["AI startup"]
+    if s.get("region") in ("india", "india_team"):
+        score += 10
+        reasons.append("India")
+    if HIRING_SIGNAL_RE.search(s.get("use_of_funds") or ""):
+        score += 10
+        reasons.append("funds for hiring / growth")
+    if matching:
+        reasons.append("skills: " + ", ".join(matching[:5]))
+    fam = family_of(text)
+    return StartupFit(score=min(100, score), matching_skills=matching, relevance="medium",
+                      recommendation="consider", reasoning="Keyword check: " + "; ".join(reasons),
+                      best_resume=best_variant(variant_texts, "AI/ML Engineer " + (fam or ""), text),
+                      likely_roles=["AI/ML Engineer"], hiring_signals=[s["use_of_funds"]] if s.get("use_of_funds") else [],
+                      talking_points=[x for x in (s.get("funding_round"), s.get("amount")) if x])
+
+
+class StartupVerdict(StartupFit):
+    relevant: bool = Field(description="True if this is a real, early-stage AI/ML product startup the candidate "
+                                       "should contact")
+    facts_ok: bool = Field(description="True if the source really says THIS company raised this funding round "
+                                       "recently (not a different company, an old round, or an acquisition)")
+    funding_round: str = Field(description="pre-seed | seed | pre-series a | series a | later | unknown, from the source")
+    india_ok: bool = Field(description="True if based in India or clearly hiring in India")
+    emails: list[EmailCheck] = Field(description="One entry per candidate email address listed")
+
+
+VERIFY_STARTUP_PROMPT = FIT_PROMPT + """
+This startup was short-listed by keyword rules from a news headline. Double-check before an email is written:
+- facts_ok / funding_round: from the news evidence above only.
+- relevant: false when AI is not core to the product, the company is not an early-stage startup, or the
+  candidate's skills do not fit.
+- emails: check each candidate address against its source text. ok=false for addresses of a different company,
+  an investor, a news site, a website builder, or an unrelated department (sales, support, privacy). A general
+  inbox (info@, hello@) of THIS company is acceptable for a small startup.
+
+CANDIDATE EMAIL ADDRESSES (with the text they were found in):
+{emails}
+"""
+
+
+def verify_startup(gemini: GeminiClient, resume: ResumeBundle, s: dict, experience: str, roles: list[str],
+                   contacts: list[dict]) -> StartupVerdict:
+    emails = "\n".join(f"- {c['email']} (type: {c.get('kind') or 'unknown'}; found at {c.get('source_url') or '?'})"
+                       f"\n  text: {(c.get('evidence') or '')[:300]}" for c in contacts) or "- none"
+    prompt = VERIFY_STARTUP_PROMPT.format(
+        experience=experience, roles=", ".join(roles), profile=profile_for_prompt(resume.profile),
+        variants=resume.variant_summary(), name=s["name"], description=s.get("description") or "not stated",
+        sector=s.get("sector") or "not stated",
+        hq=", ".join(x for x in (s.get("hq_city"), s.get("hq_country")) if x) or "not stated",
+        india_presence=s.get("india_presence") or "not stated",
+        india_hiring=s.get("india_hiring_evidence") or "not stated",
+        round=s.get("funding_round") or "?", amount=s.get("amount") or "not stated", date=s.get("funding_date") or "?",
+        investors=", ".join(s.get("investors") or []) or "not stated",
+        founders=", ".join(s.get("founders") or []) or "not stated",
+        use_of_funds=s.get("use_of_funds") or "not stated",
+        evidence=f"{s.get('source_title') or ''} — {s.get('evidence') or ''}", emails=emails)
+    v = gemini.generate_json(prompt, StartupVerdict, temperature=0)
+    if v.best_resume not in resume.variants:
+        v.best_resume = resume.pick(v.best_resume, " ".join(v.likely_roles or []))
+    apply_startup_policy(v, s.get("region"))
+    return v

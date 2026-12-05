@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass, field
+from datetime import date
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -33,8 +34,9 @@ class Settings:
     daily_email_limit: int = 20                 # hard cap on emails sent per day
     duplicate_window_days: int = 30            # don't email same recipient+company again within N days
 
-    candidate_experience: str = "1 year and 8 months"
+    candidate_experience: str = "1 year and 8 months"   # worked out from candidate_start by load_settings
     candidate_experience_months: int = 20
+    candidate_start: str = "2025-03"            # first month of professional experience (CANDIDATE_START=YYYY-MM)
     max_required_years: float = 2.0             # jobs whose *minimum* exceeds this are filtered out
 
     target_roles: list[str] = field(default_factory=lambda: [
@@ -65,6 +67,8 @@ class Settings:
     max_posting_age_days: int = 45
     deep_email_search: bool = True              # extra email-focused searches when none found
     auto_draft: bool = True                     # draft an email automatically when a contact email is found
+    min_keyword_score: int = 45                 # keyword relevance (no AI) needed before any Gemini call
+    reject_large_companies: bool = True         # MNCs / large companies: no cold email (apply on their portal)
     web_port: int = 8765
 
     # Funded-startup outreach
@@ -75,6 +79,20 @@ class Settings:
     # Daily headless run (python run.py --daily, e.g. on GitHub Actions) and laptop data sync
     daily_run_minutes: int = 35                 # time budget for discovery/contacts/drafting in one daily run
     data_repo: Path | None = None               # git clone holding data/ (DATA_REPO_SYNC); None = no sync
+
+
+def experience_wording(start: str, today: date | None = None) -> tuple[str, int]:
+    """'2025-03' -> ('1 year and 9 months', 21) in December 2026. Counts whole months, start month included."""
+    today = today or date.today()
+    y, m = (int(x) for x in start.split("-")[:2])
+    months = max(0, (today.year - y) * 12 + today.month - m)
+    years, rest = divmod(months, 12)
+    parts = []
+    if years:
+        parts.append(f"{years} year" + ("s" if years > 1 else ""))
+    if rest or not years:
+        parts.append(f"{rest} month" + ("s" if rest != 1 else ""))
+    return " and ".join(parts), months
 
 
 def load_settings(env_file: Path | None = None) -> Settings:
@@ -90,6 +108,12 @@ def load_settings(env_file: Path | None = None) -> Settings:
     s.web_port = _int("WEB_PORT", s.web_port)
     s.funding_window_days = _int("FUNDING_WINDOW_DAYS", s.funding_window_days)
     s.daily_run_minutes = _int("DAILY_RUN_MINUTES", s.daily_run_minutes)
+    s.min_keyword_score = _int("MIN_KEYWORD_SCORE", s.min_keyword_score)
+    s.candidate_start = os.getenv("CANDIDATE_START", s.candidate_start)
+    try:
+        s.candidate_experience, s.candidate_experience_months = experience_wording(s.candidate_start)
+    except ValueError:
+        pass                                    # malformed CANDIDATE_START: keep the defaults
     if os.getenv("DATA_DIR"):                   # e.g. a private data repo: <clone>/data
         data_dir = Path(os.environ["DATA_DIR"]).expanduser().resolve()
         s.db_path, s.cache_dir = data_dir / "jobs.db", data_dir / "cache"

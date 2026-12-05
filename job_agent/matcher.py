@@ -108,3 +108,55 @@ def apply_experience_policy(result: MatchResult) -> MatchResult:
     if min_y is not None and min_y > 2:
         result.recommendation = "skip"
     return result
+
+
+# ---------------------------------------------------------------- final check before drafting (one Gemini call)
+class EmailCheck(BaseModel):
+    email: str = Field(description="The address exactly as listed")
+    ok: bool = Field(description="True only if the address belongs to this hiring company (or the agency named in "
+                                 "the posting) and is a sensible place to send a job application")
+    reason: str = Field(description="One short sentence")
+
+
+class JobVerdict(MatchResult):
+    relevant: bool = Field(description="True if the candidate should apply: an AI/ML engineering role that fits the "
+                                       "candidate's skills and experience rules")
+    large_company: bool = Field(description="True if the employer is a large company / MNC (thousands of employees, "
+                                            "global IT services or consulting, big tech, large bank or enterprise)")
+    location_ok: bool = Field(description="True if the job is based in India or remote from India")
+    emails: list[EmailCheck] = Field(description="One entry per candidate email address listed")
+
+
+VERIFY_PROMPT = MATCH_PROMPT + """
+This job was short-listed by keyword rules. Double-check it before an application email is written:
+- relevant: false if the role is not really AI/ML engineering (e.g. data analyst, BI, sales, pure data entry,
+  annotation, non-technical), if the experience rules above say "skip", or if the posting is closed.
+- LinkedIn labels most junior roles "Entry level" (a seniority tag, often shown as "Full-time Entry level role").
+  That tag alone is NOT an experience requirement: set entry_level=true only when the text itself asks for
+  freshers, graduates or 0-1 year.
+- large_company: judge from the company name and the description.
+- location_ok: India or remote-from-India only.
+- emails: check each candidate address below against its source text. ok=false for addresses of a different
+  company, a job board, a website builder, an unrelated department (finance, sales, support, privacy), or a
+  person who clearly hires for something else. A general inbox such as info@ of THIS company is acceptable
+  (ok=true) but the careers / HR / jobs inbox is better when both exist.
+
+CANDIDATE EMAIL ADDRESSES (with the text they were found in):
+{emails}
+"""
+
+
+def verify_job(gemini: GeminiClient, resume: ResumeBundle, job: dict, experience: str, months: int,
+               roles: list[str], contacts: list[dict]) -> JobVerdict:
+    emails = "\n".join(f"- {c['email']} (type: {c.get('kind') or 'unknown'}; found at {c.get('source_url') or '?'})"
+                       f"\n  text: {(c.get('evidence') or '')[:300]}" for c in contacts) or "- none"
+    prompt = VERIFY_PROMPT.format(
+        experience=experience, months=months, roles=", ".join(roles),
+        profile=profile_for_prompt(resume.profile), variants=resume.variant_summary(),
+        company=job["company"], title=job["title"], location=job.get("location", ""),
+        description=(job.get("description") or "")[:9000], emails=emails)
+    v = gemini.generate_json(prompt, JobVerdict, temperature=0)
+    if v.best_resume not in resume.variants:
+        v.best_resume = resume.pick(v.best_resume, job["title"])
+    apply_experience_policy(v)
+    return v

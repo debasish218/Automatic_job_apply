@@ -492,7 +492,7 @@ def create_app(st: AppState) -> FastAPI:
     @app.post("/api/startups/{sid}/rescore")
     def startup_rescore(sid: int):
         _startup_detail(sid)
-        _gemini_call(sp.score, sid)
+        _gemini_call(sp.verify, sid)              # "Re-score" = the Gemini check
         return _startup_detail(sid)
 
     @app.post("/api/startups/{sid}/find-contacts")
