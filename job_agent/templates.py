@@ -84,7 +84,8 @@ def first_name(name: str | None) -> str | None:
 
 
 def signature(profile) -> str:
-    return "\n".join(x.strip() for x in (profile.name, profile.linkedin, profile.phone) if x and x.strip())
+    """Name, GitHub link, phone number (the user's choice; no LinkedIn)."""
+    return "\n".join(x.strip() for x in (profile.name, profile.github, profile.phone) if x and x.strip())
 
 
 def job_email(profile, title: str, company: str, experience: str, skills: str,

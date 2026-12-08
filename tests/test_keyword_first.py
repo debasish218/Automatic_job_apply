@@ -14,7 +14,7 @@ from job_agent.templates import job_email, skills_line, startup_email
 RESUME_SKILLS = set(skills_in("Python PyTorch OpenCV YOLOX object detection computer vision RAG LangChain LLMs "
                               "FastAPI Docker AWS deep learning real-time video inference"))
 PROFILE = SimpleNamespace(name="Asha Rao", linkedin="https://www.linkedin.com/in/example", phone="+91 90000 00000",
-                          email="asha@example.com", github="")
+                          email="asha@example.com", github="https://github.com/example")
 
 
 def test_experience_wording_from_start_month():
@@ -78,7 +78,7 @@ def test_templates_follow_the_users_wording():
     d = job_email(PROFILE, "ML Engineer", "Acme", "1 year and 9 months", skills, None)
     assert d.body.startswith("Hi Hiring Team,\n\nI came across the ML Engineer opening at Acme")
     assert "I have 1 year and 9 months of experience in AI/ML" in d.body
-    assert d.body.endswith("Best regards,\nAsha Rao\nhttps://www.linkedin.com/in/example\n+91 90000 00000")
+    assert d.body.endswith("Best regards,\nAsha Rao\nhttps://github.com/example\n+91 90000 00000")
     s = startup_email(PROFILE, "NovaVision", "seed", "1 year and 9 months", skills, "Ravi Kumar")
     assert s.body.startswith("Hi Ravi,\n\nI recently came across the news about NovaVision's seed funding.")
     assert "[" not in d.body + s.body                       # no placeholders left
