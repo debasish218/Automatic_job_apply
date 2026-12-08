@@ -117,7 +117,8 @@ search result*, *LinkedIn search result* (name/profile, no email), *Added by you
 
 ### Gemini free-tier quotas
 Each Gemini model has its own small daily free quota. Work is spread over a pool of Gemini models
-and Gemini is only used for the final check of short-listed jobs that have an email. When all models are
+and Gemini is used only for the final check of short-listed jobs that have an email, to read funding
+round-up articles (up to 6 per run) and to pick a company's own website when the rules cannot (up to 15 per run). When all models are
 exhausted, discovery and email search continue; the checks and drafts wait for the next run.
 
 ## Gmail setup (one time)

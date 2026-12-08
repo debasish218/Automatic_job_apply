@@ -18,7 +18,7 @@ from .gemini_client import GeminiBusy
 from .pipeline import Pipeline, QuotaExhausted, SendResult, resolve_attachment
 from .recruiter import USER_PROVIDED, is_valid_email
 from .search.funding import (FUNDING_QUERIES, DealCandidate, check_deal, deals_by_rules, domain_from_website,
-                             norm_round, verified_evidence)
+                             extract_deals, norm_round, verified_evidence)
 from .search.contacts import NOT_COMPANY_SITE, pick_company_site  # noqa: F401 (re-exported)
 from .search.searx import SearxError
 from .search.site_emails import crawl_site_emails
@@ -82,6 +82,7 @@ class StartupPipeline:
     # ============================================================== discovery
     def scan(self, stop: threading.Event) -> ScanReport:
         rep = ScanReport()
+        llm_articles = 6                     # round-up articles read with Gemini per scan (many deals each)
         self._resume_unfinished(stop)
         due = self.db.due_queries(FUNDING_QUERIES, self.s.query_cooldown_hours, self.s.funding_queries_per_scan)
         if not due:
@@ -106,7 +107,19 @@ class StartupPipeline:
                     break
                 self.p.status_text = f"Reading funding news: {r.title[:70]}"
                 try:
-                    cands, _ = deals_by_rules(self.p.fetcher, r)           # headline + article, no LLM
+                    cands, why = deals_by_rules(self.p.fetcher, r)         # headline + article, no LLM
+                    if not cands and llm_articles > 0 and not self.p.llm_paused():
+                        # a round-up ("Funding Galore: 12 startups raised…") or an unusual headline: Gemini reads it
+                        llm_articles -= 1
+                        try:
+                            with self.p._lock:
+                                cands, _ = self.p._gemini(extract_deals, self.p.gemini, self.p.fetcher, r)
+                            for c in cands:
+                                c.extra["recent_search"] = True
+                        except QuotaExhausted:
+                            self.p.llm_paused_until = float("inf")
+                        except GeminiBusy:
+                            self.p.llm_paused_until = time.monotonic() + 600
                 except Exception as e:
                     log.exception("Funding extraction failed for %s", r.url)
                     rep.errors.append(f"{r.url}: {e}")
@@ -270,6 +283,15 @@ class StartupPipeline:
             self.p.event(f"Website search failed for {st['name']}: {e}", "warn")
             return
         dom = pick_company_site(st["name"], results)
+        if not dom and self.p.site_llm_left > 0 and not self.p.llm_paused():
+            from .search.contacts import choose_company_site
+            self.p.site_llm_left -= 1
+            try:
+                dom = choose_company_site(self.p.gemini, st["name"], f"AI startup: {st.get('description') or ''} "
+                                          f"({st.get('hq_city') or ''})", results)
+            except Exception as e:                       # Gemini busy / out of quota: rules only
+                log.warning("Gemini website look-up failed for %s: %s", st["name"], e)
+                dom = None
         if dom:
             self.db.update_startup(startup_id, domain=dom, website=st.get("website") or f"https://{dom}")
             self.p.event(f"Website for {st['name']}: {dom}", "muted")

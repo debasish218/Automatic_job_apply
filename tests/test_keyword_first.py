@@ -188,3 +188,53 @@ def test_same_name_companies_rejected_without_known_domain():
     assert ok("Sia", "sia.ai") and ok("Acme Labs", "acmeai.com") and ok("StarZen", "starzen.in")
     assert not ok("Sia", "siasgroupco.com") and not ok("Sia", "sia-partners.com")
     assert not ok("iShare Inc.", "isharehr.com") and not ok("Agam Capital India", "agam.com")
+
+
+def _res(url, title="", snippet=""):
+    return SimpleNamespace(url=url, title=title, snippet=snippet)
+
+
+def test_gemini_website_choice_must_be_a_result():
+    from job_agent.search.contacts import _SiteChoice, choose_company_site
+    results = [_res("https://www.linkedin.com/company/sia"), _res("https://sia.ai/about", "Sia — AI for retail"),
+               _res("https://siasgroupco.com", "SIAS Group UAE")]
+
+    class G:
+        def __init__(self, d, conf="high"):
+            self.out = _SiteChoice(domain=d, confidence=conf)
+
+        def generate_json(self, *a, **k):
+            return self.out
+    assert choose_company_site(G("sia.ai"), "Sia", "GenAI engineer, Mumbai", results) == "sia.ai"
+    assert choose_company_site(G("www.sia.ai"), "Sia", "", results) == "sia.ai"
+    assert choose_company_site(G("sia-invented.com"), "Sia", "", results) is None      # not among the results
+    assert choose_company_site(G("linkedin.com"), "Sia", "", results) is None          # never a directory site
+    assert choose_company_site(G("sia.ai", "low"), "Sia", "", results) is None
+
+
+def test_roundup_read_by_gemini_when_rules_cannot(monkeypatch, tmp_path):
+    import job_agent.startups as stm
+    from job_agent.search.funding import Deal, DealCandidate
+    calls = []
+
+    def fake_extract(gemini, fetcher, r):
+        calls.append(r.url)
+        d = Deal(company="NovaVision", website="", description="computer vision for retail", sector="AI",
+                 is_ai_related=True, funding_round="seed", amount="$2M", funding_date="", investors=[], hq_city="Pune",
+                 hq_country="India", founded_year="", founders=[], india_presence="", hires_from_india_evidence="",
+                 use_of_funds="", evidence_quote="NovaVision raised $2M")
+        return [DealCandidate(d, r.url, r.title, "Funding Galore: NovaVision raised $2M seed", None)], "fetched"
+    monkeypatch.setattr(stm, "extract_deals", fake_extract)
+    monkeypatch.setattr(stm, "deals_by_rules", lambda f, r: ([], "roundup_skipped"))
+    seen = []
+    p = SimpleNamespace(
+        s=Settings(gemini_api_key=None), db=dbm.Database(tmp_path / "t.db"), gemini=None, fetcher=None,
+        searx=SimpleNamespace(search=lambda q, **k: [_res(f"https://inc42.example/{q[:5]}",
+                                                         "Funding Galore: 12 Indian startups raised funding")]),
+        llm_paused=lambda: False, _lock=__import__("threading").RLock(), status_text="",
+        event=lambda *a, **k: None, _gemini=lambda fn, *a, **k: fn(*a, **k), llm_paused_until=0.0)
+    sp = stm.StartupPipeline(p)
+    sp._handle_deal = lambda c, rep: seen.append(c.deal.company)
+    sp._resume_unfinished = lambda stop: None
+    sp.scan(__import__("threading").Event())
+    assert 1 <= len(calls) <= 6 and "NovaVision" in seen

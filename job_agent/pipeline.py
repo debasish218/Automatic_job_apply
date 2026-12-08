@@ -73,6 +73,7 @@ class Pipeline:
         self.variant_texts = {k: v.text for k, v in resume.variants.items()} if resume else {}
         self.resume_skills = set(skills_in("\n".join(self.variant_texts.values())))
         self.llm_paused_until = 0.0             # Gemini out of quota / overloaded: keep working without it
+        self.site_llm_left = 15                 # Gemini website look-ups per run (light model)
         self.queries = build_queries(settings.target_roles)
         self._emit = on_event or (lambda msg, level, job_id: None)
         self.status_text = "idle"
@@ -346,9 +347,17 @@ class Pipeline:
             dom = domain or job.get("company_domain")
             if deep and dom and not any(r["email"] for r in recs):
                 recs = self._website_contacts(job_id, job, dom) or recs
+            kind = "deep" if deep else "quick"
+            if deep and not any(r["email"] for r in recs):
+                found_dom = self._gemini_website(job)          # rules could not tell which site is theirs
+                kind = "deep-site"
+                if found_dom and found_dom != dom:
+                    self.db.conn.execute("UPDATE jobs SET company_domain=? WHERE id=?", (found_dom, job_id))
+                    self.db.conn.commit()
+                    recs = self._website_contacts(job_id, job, found_dom) or recs
             n_email = sum(1 for r in recs if r["email"])
             self.db.conn.execute("UPDATE jobs SET contacts_searched=? WHERE id=?",
-                                 (f"{'deep' if deep else 'quick'} {dbm.now()}", job_id))
+                                 (f"{kind} {dbm.now()}", job_id))
             self.db.conn.commit()
             self.event(f"{'Deep email search' if deep else 'Contacts'} for {job['company']}: {len(recs)} contacts, "
                        f"{n_email} with email", "good" if n_email else "info", job_id)
@@ -358,6 +367,32 @@ class Pipeline:
     # resort: the recipient order puts careers / HR / jobs inboxes first.
     SITE_KINDS = {"careers_inbox": "careers_inbox", "recruiter": "recruiter", "founder": "founder",
                   "team_member": "team_member", "general_inbox": "general_inbox"}
+
+    def _gemini_website(self, job: dict) -> str | None:
+        """One light Gemini call: which search result is the company's own website? (limited per run)"""
+        from .search.contacts import choose_company_site
+        if self.site_llm_left <= 0 or self.llm_paused() or not job.get("company"):
+            return None
+        city = (job.get("location") or "").split(",")[0].strip()
+        try:
+            results = self.searx.search(f'"{job["company"]}" {city} official website')
+        except SearxError as e:
+            log.warning("%s", e)
+            return None
+        self.site_llm_left -= 1
+        ctx = f"Hiring for '{job['title']}' in {job.get('location') or 'India'}. {(job.get('snippet') or '')[:300]}"
+        try:
+            dom = choose_company_site(self.gemini, job["company"], ctx, results)
+        except GeminiBusy:
+            self.llm_paused_until = time.monotonic() + 600
+            return None
+        except GeminiError as e:
+            if "No Gemini model available" in str(e):
+                self.llm_paused_until = float("inf")
+            return None
+        if dom:
+            self.event(f"Website for {job['company']} (Gemini): {dom}", "muted", job["id"])
+        return dom
 
     def _website_contacts(self, job_id: int, job: dict, domain: str) -> list[dict] | None:
         """Read careers / contact pages on the company's own site (no Gemini). Returns the updated contacts."""
@@ -387,7 +422,8 @@ class Pipeline:
 
         def due(j: dict) -> bool:
             last = (self.db.get_job(j["id"]).get("contacts_searched") or "").split(" ")
-            return not (last[0] == "deep" and len(last) > 1 and last[-1] >= retry_before)
+            # "deep" (before the Gemini website step existed) is retried once; "deep-site" waits 7 days
+            return not (last[0] == "deep-site" and len(last) > 1 and last[-1] >= retry_before)
 
         jobs = [j for j in self.db.list_jobs([dbm.PENDING]) if not j["emails_found"] and due(j)]
         searched = found = 0

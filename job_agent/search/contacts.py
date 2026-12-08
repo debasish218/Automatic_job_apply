@@ -15,6 +15,8 @@ import re
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 
+from pydantic import BaseModel, Field
+
 from ..recruiter import EMAIL_RE, classify_startup, is_legal_contact
 from .fetch import PageFetcher, host_of, is_data_broker, is_never_fetch
 from .searx import SearxClient, SearxError
@@ -269,3 +271,47 @@ class ContactFinder:
                 "team_member": 3, "general_inbox": 5, "other_function": 9}
         return sorted(result.values(), key=lambda f: (rank.get(f.kind, 4), not f.domain_match,
                                                       f.verification != "verified_on_page"))
+
+
+# ---------------------------------------------------------------- Gemini picks the company's own website
+class _SiteChoice(BaseModel):
+    domain: str = Field(description="The hiring company's own website domain, exactly as in one of the result URLs "
+                                    "(e.g. 'acme.ai'), or empty if none of the results is clearly its own website")
+    confidence: str = Field(description="high | medium | low")
+
+
+SITE_PROMPT = """Which search result is the official website of this company?
+Company: "{company}"
+What we know about it: {context}
+
+Rules: choose only a result that is clearly THIS company's own website (not a job board, news site, directory,
+LinkedIn, or a different company with a similar name in another country or industry). Return its domain exactly
+as in the URL. If unsure, return an empty domain.
+
+RESULTS:
+{results}
+"""
+
+
+def choose_company_site(gemini, company: str, context: str, results) -> str | None:
+    """One light Gemini call. The answer must be one of the result hosts (no invented domains)."""
+    hosts = {}
+    lines = []
+    for i, r in enumerate(results[:12]):
+        h = host_of(r.url).removeprefix("www.")
+        if not h or NOT_COMPANY_SITE.search(h) or is_data_broker(r.url):
+            continue
+        hosts.setdefault(h, r.url)
+        lines.append(f"[{i}] {r.url}\n    {r.title}\n    {(r.snippet or '')[:200]}")
+    if not lines:
+        return None
+    out = gemini.generate_json(SITE_PROMPT.format(company=company, context=context[:600], results="\n".join(lines)),
+                               _SiteChoice, temperature=0, task="light")
+    d = (out.domain or "").strip().lower().removeprefix("https://").removeprefix("http://").removeprefix("www.")
+    d = d.split("/")[0]
+    if not d or out.confidence.lower() == "low":
+        return None
+    for h in hosts:                       # must be one of the results
+        if h == d or h.endswith("." + d) or d.endswith("." + h):
+            return d
+    return None
