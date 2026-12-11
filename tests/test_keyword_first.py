@@ -238,3 +238,49 @@ def test_roundup_read_by_gemini_when_rules_cannot(monkeypatch, tmp_path):
     sp._resume_unfinished = lambda stop: None
     sp.scan(__import__("threading").Event())
     assert 1 <= len(calls) <= 6 and "NovaVision" in seen
+
+
+def test_gmail_reconnects_once_after_broken_pipe(tmp_path):
+    from job_agent.gmail_client import GmailClient
+    g = GmailClient(tmp_path / "c.json", tmp_path / "t.json")
+    calls = []
+
+    class Req:
+        def execute(self):
+            calls.append(1)
+            if len(calls) == 1:
+                raise BrokenPipeError(32, "Broken pipe")
+            return {"id": "ok"}
+
+    g._service = object()
+    g._ready = lambda: setattr(g, "_service", g._service or object())
+    assert g._retry(lambda: Req()) == {"id": "ok"}
+    assert len(calls) == 2
+
+
+def test_search_stops_when_every_engine_refuses(monkeypatch):
+    import threading
+    from types import SimpleNamespace
+    from job_agent.pipeline import Pipeline
+
+    class Searx:
+        last_unresponsive = {"google": "access denied", "bing": "access denied", "brave": "too many requests",
+                             "duckduckgo": "CAPTCHA"}
+        n = 0
+
+        def search(self, q, time_range=None):
+            Searx.n += 1
+            return []
+
+    events = []
+    p = Pipeline.__new__(Pipeline)
+    p.searx = Searx()
+    p.search_blocked = {}
+    p.queries = [f"q{i}" for i in range(20)]
+    p.s = SimpleNamespace(query_cooldown_hours=24, queries_per_pass=20)
+    p.db = SimpleNamespace(due_queries=lambda qs, h, n: qs, record_query=lambda *a: None)
+    p.resume_unfinished = lambda stop: None
+    p.event = lambda m, *a: events.append(m)
+    p.run_pass(threading.Event())
+    assert Searx.n == 4 and p.search_blocked
+    assert any("refusing" in e for e in events)

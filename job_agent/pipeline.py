@@ -73,6 +73,7 @@ class Pipeline:
         self.variant_texts = {k: v.text for k, v in resume.variants.items()} if resume else {}
         self.resume_skills = set(skills_in("\n".join(self.variant_texts.values())))
         self.llm_paused_until = 0.0             # Gemini out of quota / overloaded: keep working without it
+        self.search_blocked: dict[str, str] = {}   # engines that refused our searches (set when all do)
         self.site_llm_left = 15                 # Gemini website look-ups per run (light model)
         self.queries = build_queries(settings.target_roles)
         self._emit = on_event or (lambda msg, level, job_id: None)
@@ -116,6 +117,7 @@ class Pipeline:
         if not due:
             self.event("All search queries ran within the cooldown window; nothing new to search yet.")
             return rep
+        blocked_streak = 0
         for q in due:
             if stop.is_set():
                 break
@@ -128,6 +130,17 @@ class Pipeline:
                 continue
             rep.queries += 1
             rep.results += len(results)
+            refused = self.searx.last_unresponsive
+            if not results and len(refused) >= 4:
+                blocked_streak += 1
+                if blocked_streak >= 4:
+                    self.search_blocked = refused
+                    self.event("Search engines are refusing this machine's searches ("
+                               + ", ".join(f"{k}: {v}" for k, v in sorted(refused.items()))
+                               + "); job search stopped for this run.", "warn")
+                    break
+            else:
+                blocked_streak = 0
             postings = [(r, site_of(r.url)) for r in results]
             postings = [(r, s) for r, s in postings if s]
             rep.postings_seen += len(postings)
@@ -425,7 +438,8 @@ class Pipeline:
             # "deep" (before the Gemini website step existed) is retried once; "deep-site" waits 7 days
             return not (last[0] == "deep-site" and len(last) > 1 and last[-1] >= retry_before)
 
-        jobs = [j for j in self.db.list_jobs([dbm.PENDING]) if not j["emails_found"] and due(j)]
+        jobs = [j for j in self.db.list_jobs([dbm.PENDING])
+                if not j["emails_found"] and due(j) and not self._drop_if_large(j)]
         searched = found = 0
         self.event(f"Email search started for {len(jobs)} matches without an email.")
         for j in jobs:
@@ -467,6 +481,13 @@ class Pipeline:
                                    r["verification"] != "verified_on_page"))
         return usable[0]
 
+    def _drop_if_large(self, job: dict) -> bool:
+        if getattr(self.s, "reject_large_companies", True) and is_large_company(job["company"]):
+            self.db.set_job_status(job["id"], dbm.FILTERED, "large company / MNC (apply on their careers site; "
+                                                            "no cold email)")
+            return True
+        return False
+
     # ============================================================== email
     def auto_draft(self, job_id: int) -> dict | None:
         """Short-listed job with an email: one Gemini check (job + addresses), then the template draft."""
@@ -477,6 +498,8 @@ class Pipeline:
             return e
         job = self.db.get_job(job_id)
         if job["status"] != dbm.PENDING:
+            return None
+        if self._drop_if_large(job):                 # e.g. short-listed before MNCs were rejected
             return None
 
         def usable() -> tuple[list[dict], dict | None]:
@@ -493,10 +516,6 @@ class Pipeline:
             return None
         a = self.db.get_analysis(job_id)
         if not (a and a.get("verified")):
-            if self.s.reject_large_companies and is_large_company(job["company"]):   # e.g. short-listed earlier
-                self.db.set_job_status(job_id, dbm.FILTERED, "large company / MNC (apply on their careers site; "
-                                                             "no cold email)")
-                return None
             if self.llm_paused():
                 return None
             cands = [r for r in recs if r["email"] and r.get("kind") not in ("other_function", "not_suitable")]

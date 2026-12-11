@@ -177,7 +177,8 @@ class GmailClient:
         """Put the email in the user's Gmail Drafts folder (NOT sent). Returns (draft_id, message_id, thread_id)."""
         self._ready()
         msg = build_message(self.account, to, subject, body, attachment, filename)
-        d = self._service.users().drafts().create(userId="me", body={"message": {"raw": _raw(msg)}}).execute()
+        d = self._retry(lambda: self._service.users().drafts().create(userId="me",
+                                                                       body={"message": {"raw": _raw(msg)}}))
         m = d.get("message") or {}
         log.info("Created Gmail draft %s to %s", d.get("id"), to)
         return d["id"], m.get("id", ""), m.get("threadId", "")
@@ -213,5 +214,16 @@ class GmailClient:
         if not self.account:
             raise RuntimeError("Could not determine your Gmail address; summary not sent.")
         msg = build_summary_message(self.account, subject, text, html)
-        sent = self._service.users().messages().send(userId="me", body={"raw": _raw(msg)}).execute()
+        sent = self._retry(lambda: self._service.users().messages().send(userId="me", body={"raw": _raw(msg)}))
         return sent["id"]
+
+    def _retry(self, make_request):
+        """Run a Gmail API request; if the connection was dropped while idle (e.g. '[Errno 32] Broken pipe' after a
+        long run), reconnect once and repeat it. Only connection errors are retried, never API errors."""
+        try:
+            return make_request().execute()
+        except ConnectionError as e:          # BrokenPipeError, ConnectionResetError, …: the request did not go through
+            log.warning("Gmail connection dropped (%s); reconnecting once", e)
+            self._service = None
+            self._ready()
+            return make_request().execute()

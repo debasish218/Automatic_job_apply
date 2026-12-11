@@ -402,6 +402,13 @@ def run_daily(s: Settings) -> int:
             report.job_matches += rep.ready
             if rep.queries == 0:            # everything searched recently (or every search failed)
                 break
+            if p.search_blocked:
+                report.errors.append(
+                    "The search engines refused today's searches from the GitHub runner ("
+                    + ", ".join(f"{k}: {v}" for k, v in sorted(p.search_blocked.items()))
+                    + "), so few or no new jobs were found. This depends on the runner's IP address and usually "
+                      "clears on another day.")
+                break
 
     def startups() -> None:
         rep = sp.scan(until(0.52))

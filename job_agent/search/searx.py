@@ -34,6 +34,9 @@ class SearxClient:
         self._lock = threading.Lock()
         self.session = requests.Session()
         self.queries_run = 0
+        # engines SearXNG reported as failing on the last query, e.g. {"google": "access denied"}; SearXNG then
+        # suspends a refusing engine (for a day after "access denied" / CAPTCHA), so it gives no more results.
+        self.last_unresponsive: dict[str, str] = {}
 
     def health(self) -> tuple[bool, str]:
         try:
@@ -63,6 +66,8 @@ class SearxClient:
             except Exception as e:
                 raise SearxError(f"search failed for {query!r}: {e}") from e
             self.queries_run += 1
+            self.last_unresponsive = {str(e[0]): str(e[1]) for e in data.get("unresponsive_engines") or []
+                                      if isinstance(e, (list, tuple)) and len(e) >= 2}
             for x in data.get("results", []):
                 url = x.get("url") or ""
                 if not url.startswith(("http://", "https://")) or url.startswith("http:///"):
